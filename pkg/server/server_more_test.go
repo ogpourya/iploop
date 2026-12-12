@@ -1,0 +1,92 @@
+package server
+
+import (
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/ogpourya/iploop/pkg/proxy"
+)
+
+func TestSuccessfulDialMarksProxyAlive(t *testing.T) {
+	echo := startEchoSocks5(t)
+	p, _ := proxy.NewProxy("socks5://" + echo)
+	r := proxy.NewRotator(proxy.RotationSequential, true, 1)
+	r.SetReviveDelay(20 * time.Millisecond)
+	r.AddProxy(p)
+	r.MarkDead(p)
+	if p.IsAlive() {
+		t.Fatal("setup: proxy should be dead")
+	}
+	time.Sleep(30 * time.Millisecond) // past revive delay: eligible again
+
+	_, addr := startTestServer(t, r)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	br := socksConnect(t, conn, "example.com", 443)
+	conn.Write([]byte("x"))
+	buf := make([]byte, 1)
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(br, buf); err != nil {
+		t.Fatalf("echo read: %v", err)
+	}
+	if !p.IsAlive() {
+		t.Fatal("proxy dialed successfully after revival but IsAlive still false (nothing marks it alive on success)")
+	}
+	if r.AliveCount() != 1 {
+		t.Fatalf("AliveCount = %d, want 1 after successful revival", r.AliveCount())
+	}
+}
+
+func TestMaxConnsCapRejectsExcess(t *testing.T) {
+	echo := startEchoSocks5(t)
+	r, _ := oneProxyRotator(t, "socks5://"+echo)
+	s := NewServer(r, false, 10, 2, false, true)
+	s.maxConns = 2
+	if err := s.Listen("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve()
+	t.Cleanup(func() { s.Close() })
+	addr := s.Addr()
+
+	held := make([]net.Conn, 0, 2)
+	for i := 0; i < 2; i++ {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		socksConnect(t, c, "example.com", 443)
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+
+	third, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer third.Close()
+	third.SetDeadline(time.Now().Add(3 * time.Second))
+	third.Write([]byte{0x05, 0x01, 0x00})
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(third, buf); err == nil {
+		t.Fatal("third connection beyond cap was served; want immediate close")
+	}
+}
+
+func TestAddConnAfterCloseRejected(t *testing.T) {
+	s := NewServer(proxy.NewRotator(proxy.RotationSequential, false, 1), false, 10, 2, false, true)
+	s.Close()
+	_, srv := tcpPair(t)
+	if s.addConn(srv) {
+		t.Fatal("addConn after Close returned true; late conn would escape the close snapshot")
+	}
+}

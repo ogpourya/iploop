@@ -127,6 +127,23 @@ func TestParseVmessGRPCAndXHTTP(t *testing.T) {
 	}
 }
 
+func TestParseUppercaseScheme(t *testing.T) {
+	ob, err := ParseLink("TROJAN://pw@host:443?security=tls#x")
+	if err != nil {
+		t.Fatalf("uppercase trojan: %v", err)
+	}
+	if ob.Protocol != "trojan" {
+		t.Fatalf("protocol = %q", ob.Protocol)
+	}
+	ob, err = ParseLink("HyStErIa2://pw@host:443#x")
+	if err != nil {
+		t.Fatalf("mixed-case hysteria2: %v", err)
+	}
+	if ob.Protocol != "hysteria" {
+		t.Fatalf("protocol = %q", ob.Protocol)
+	}
+}
+
 func TestParseDefaults(t *testing.T) {
 	ob, err := ParseLink("vless://uuid@host?security=none#x")
 	if err != nil {

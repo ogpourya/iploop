@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/ogpourya/iploop/pkg/proxy"
@@ -15,8 +14,6 @@ type Display struct {
 	rotator *proxy.Rotator
 	stats   *server.Stats
 	out     io.Writer
-	stop    chan struct{}
-	once    sync.Once
 }
 
 func NewDisplay(rotator *proxy.Rotator, stats *server.Stats) *Display {
@@ -24,18 +21,11 @@ func NewDisplay(rotator *proxy.Rotator, stats *server.Stats) *Display {
 		rotator: rotator,
 		stats:   stats,
 		out:     os.Stdout,
-		stop:    make(chan struct{}),
 	}
 }
 
 func (d *Display) Start() {
 	go d.run()
-}
-
-func (d *Display) Stop() {
-	d.once.Do(func() {
-		close(d.stop)
-	})
 }
 
 func (d *Display) run() {
@@ -45,13 +35,8 @@ func (d *Display) run() {
 	fmt.Fprint(d.out, "\033[?25l")
 	defer fmt.Fprint(d.out, "\033[?25h\n")
 
-	for {
-		select {
-		case <-d.stop:
-			return
-		case <-ticker.C:
-			d.render()
-		}
+	for range ticker.C {
+		d.render()
 	}
 }
 

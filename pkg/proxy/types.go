@@ -148,11 +148,11 @@ func (p *Proxy) IsAlive() bool {
 }
 
 // eligible reports whether the proxy may be picked at now: alive, or dead
-// long enough ago that a retry is due (see reviveDelay).
-func (p *Proxy) eligible(now time.Time) bool {
+// long enough ago that a retry is due (delay is the rotator's revive delay).
+func (p *Proxy) eligible(now time.Time, delay time.Duration) bool {
 	if p.alive.Load() {
 		return true
 	}
 	deadAt := p.deadAt.Load()
-	return deadAt > 0 && now.UnixNano()-deadAt >= int64(reviveDelay)
+	return deadAt > 0 && now.UnixNano()-deadAt >= int64(delay)
 }

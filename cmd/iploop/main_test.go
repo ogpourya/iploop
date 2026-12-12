@@ -117,6 +117,7 @@ func TestWatchAllDeadFires(t *testing.T) {
 	defer func() { watchCheckInterval = old }()
 
 	r := proxy.NewRotator(proxy.RotationSequential, true, 1)
+	r.SetReviveDelay(30 * time.Millisecond)
 	p := mustP(t, "socks5://127.0.0.1:1")
 	r.AddProxy(p)
 	r.MarkDead(p)

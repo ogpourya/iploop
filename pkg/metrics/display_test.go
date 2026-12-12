@@ -27,7 +27,7 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-func TestDisplayRenderAndStop(t *testing.T) {
+func TestDisplayRender(t *testing.T) {
 	r := proxy.NewRotator(proxy.RotationSequential, false, 1)
 	p, _ := proxy.NewProxy("socks5://127.0.0.1:1080")
 	r.AddProxy(p)
@@ -55,14 +55,6 @@ func TestDisplayRenderAndStop(t *testing.T) {
 	}
 	if out.String() == line {
 		t.Fatal("ticker never rendered after Start")
-	}
-	d.Stop()
-	d.Stop() // second stop must not panic (closed channel)
-	time.Sleep(300 * time.Millisecond)
-	s1 := out.String()
-	time.Sleep(300 * time.Millisecond)
-	if out.String() != s1 {
-		t.Fatal("display kept rendering after Stop")
 	}
 }
 

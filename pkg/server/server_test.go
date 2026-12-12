@@ -420,3 +420,10 @@ func TestSendReplyForms(t *testing.T) {
 		t.Fatalf("v6 reply = %v (len %d)", b, len(b))
 	}
 }
+
+// activeConnCount is a test-only helper (kept out of production code).
+func (s *Server) activeConnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}

@@ -51,6 +51,8 @@ type Server struct {
 	verbose    bool
 	mu         sync.Mutex
 	conns      map[net.Conn]struct{} // live client + target conns, closed by Close
+	closed     bool                  // guarded by mu; set by Close
+	maxConns   int                   // cap on simultaneous conns; excess closed at once
 }
 
 func NewServer(rotator *proxy.Rotator, trustProxy bool, retryDelay int, dialTimeout int, verbose bool, noDNS bool) *Server {
@@ -72,10 +74,11 @@ func NewServer(rotator *proxy.Rotator, trustProxy bool, retryDelay int, dialTime
 				return &buf
 			},
 		},
-		ctx:     ctx,
-		cancel:  cancel,
-		verbose: verbose,
-		conns:   make(map[net.Conn]struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
+		verbose:  verbose,
+		conns:    make(map[net.Conn]struct{}),
+		maxConns: 1024,
 	}
 }
 
@@ -114,28 +117,37 @@ func (s *Server) Serve() error {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
+		if s.stats.ActiveConns.Load() >= int64(s.maxConns) {
+			conn.Close()
+			continue
+		}
+		if !s.addConn(conn) { // shutting down; do not let this conn escape Close
+			conn.Close()
+			continue
+		}
 		s.stats.ActiveConns.Add(1)
 		s.wg.Add(1)
 		go s.handleConnection(conn)
 	}
 }
 
-func (s *Server) addConn(c net.Conn) {
+// addConn tracks c for shutdown closing. It reports false once Close has
+// begun, so a connection accepted concurrently with Close is rejected by
+// the caller instead of escaping the snapshot below.
+func (s *Server) addConn(c net.Conn) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	s.conns[c] = struct{}{}
-	s.mu.Unlock()
+	return true
 }
 
 func (s *Server) removeConn(c net.Conn) {
 	s.mu.Lock()
 	delete(s.conns, c)
 	s.mu.Unlock()
-}
-
-func (s *Server) activeConnCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.conns)
 }
 
 func (s *Server) Close() error {
@@ -146,6 +158,7 @@ func (s *Server) Close() error {
 	// Close live conns so relay goroutines blocked on them can return;
 	// without this wg.Wait hangs on the first long-lived tunnel.
 	s.mu.Lock()
+	s.closed = true
 	live := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		live = append(live, c)
@@ -216,6 +229,7 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 	s.stats.SuccessRequests.Add(1)
 	if usedProxy != nil {
 		usedProxy.RecordRequest(latency)
+		s.rotator.MarkAlive(usedProxy) // a working dial clears any dead flag
 	}
 
 	var bindAddr *net.TCPAddr

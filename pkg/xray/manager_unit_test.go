@@ -195,18 +195,11 @@ func TestHTTPDownloadAndVerify(t *testing.T) {
 	payload := []byte("fake-zip-bytes")
 	sum := sha256.Sum256(payload)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/file":
+		if r.URL.Path == "/file" {
 			w.Write(payload)
-		case "/good.dgst":
-			fmt.Fprintf(w, "SHA2-256=%s\n", hex.EncodeToString(sum[:]))
-		case "/bad.dgst":
-			fmt.Fprint(w, "SHA2-256=0000\n")
-		case "/release":
-			fmt.Fprint(w, `{"tag_name":"v26.1.2"}`)
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
@@ -215,21 +208,15 @@ func TestHTTPDownloadAndVerify(t *testing.T) {
 	if err := httpDownloadFile(srv.URL+"/file", dest); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifySHA256(dest, srv.URL+"/good.dgst"); err != nil {
-		t.Fatalf("good dgst: %v", err)
+	// Pinned-checksum verification: expected hex is compiled in, not fetched.
+	if err := verifySHA256(dest, hex.EncodeToString(sum[:])); err != nil {
+		t.Fatalf("good pinned checksum: %v", err)
 	}
-	if err := verifySHA256(dest, srv.URL+"/bad.dgst"); err == nil {
-		t.Fatal("bad dgst: want mismatch error")
+	if err := verifySHA256(dest, "0000000000000000000000000000000000000000000000000000000000000000"); err == nil {
+		t.Fatal("wrong pinned checksum: want mismatch error")
 	}
 	if err := httpDownloadFile(srv.URL+"/missing", filepath.Join(dir, "x")); err == nil {
 		t.Fatal("404 download: want error")
-	}
-	v, err := fetchLatestXrayVersionFrom(srv.URL + "/release")
-	if err != nil || v != "v26.1.2" {
-		t.Fatalf("version = %q, %v", v, err)
-	}
-	if _, err := fetchLatestXrayVersionFrom(srv.URL + "/nope"); err == nil {
-		t.Fatal("404 version fetch: want error")
 	}
 }
 
@@ -344,4 +331,21 @@ func TestManagerRestartsCrashedBatch(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatal("xray port never came back after process kill (no restart supervision)")
+}
+
+// Test-only helpers (kept out of production code).
+func (m *Manager) usedPortsSnapshot() map[int]struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int]struct{}, len(m.usedPorts))
+	for p := range m.usedPorts {
+		out[p] = struct{}{}
+	}
+	return out
+}
+
+func (m *Manager) batchesSnapshot() []*runningBatch {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]*runningBatch(nil), m.batches...)
 }

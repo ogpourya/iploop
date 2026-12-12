@@ -113,11 +113,8 @@ func TestRandomStrategyVisitsAll(t *testing.T) {
 }
 
 func TestDeadProxyRevivesAfterDelay(t *testing.T) {
-	old := reviveDelay
-	reviveDelay = 30 * time.Millisecond
-	defer func() { reviveDelay = old }()
-
 	r := NewRotator(RotationSequential, true, 1)
+	r.SetReviveDelay(30 * time.Millisecond)
 	a := mustProxy(t, "socks5://1.1.1.1:1080")
 	r.AddProxy(a)
 	r.MarkDead(a)

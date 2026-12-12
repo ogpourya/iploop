@@ -5,12 +5,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 )
-
-// shortcut: a dead proxy becomes eligible again after this long; raise/lower
-// here if real-world flapping shows the interval is wrong.
-var reviveDelay = time.Minute
 
 var ErrAllProxiesDead = errors.New("all proxies are dead")
 
@@ -28,13 +25,6 @@ func (s RotationStrategy) String() string {
 	return "sequential"
 }
 
-func ParseRotationStrategy(s string) RotationStrategy {
-	if s == "sequential" || s == "seq" {
-		return RotationSequential
-	}
-	return RotationRandom
-}
-
 type Rotator struct {
 	proxies     []*Proxy
 	seen        map[string]bool
@@ -50,10 +40,11 @@ type Rotator struct {
 	poolCache   []*Proxy
 	poolDirty   bool // set when membership/liveness changes; getPool rebuilds once
 	lastBuild   time.Time
+	reviveDelay atomic.Int64 // nanoseconds; see ReviveDelay
 }
 
 func NewRotator(strategy RotationStrategy, skipDead bool, requestsPer int) *Rotator {
-	return &Rotator{
+	r := &Rotator{
 		proxies:     make([]*Proxy, 0, 64),
 		seen:        make(map[string]bool),
 		strategy:    strategy,
@@ -62,6 +53,20 @@ func NewRotator(strategy RotationStrategy, skipDead bool, requestsPer int) *Rota
 		poolCache:   make([]*Proxy, 0, 64),
 		poolDirty:   true,
 	}
+	// shortcut: fixed 60s revival for every deployment; tune via SetReviveDelay
+	// if real-world flapping shows the interval is wrong.
+	r.reviveDelay.Store(int64(time.Minute))
+	return r
+}
+
+// ReviveDelay is how long a dead proxy stays ineligible before it is
+// retried, and how long all-dead must hold before watchers give up.
+func (r *Rotator) ReviveDelay() time.Duration {
+	return time.Duration(r.reviveDelay.Load())
+}
+
+func (r *Rotator) SetReviveDelay(d time.Duration) {
+	r.reviveDelay.Store(int64(d))
 }
 
 func (r *Rotator) AddProxy(p *Proxy) {
@@ -104,14 +109,15 @@ func (r *Rotator) getPool() ([]*Proxy, error) {
 	}
 	// Rebuild when dirty, or when dead proxies may have crossed the revive
 	// delay since the last build (eligibility changes with time alone).
-	if !r.poolDirty && time.Since(r.lastBuild) < reviveDelay {
+	delay := r.ReviveDelay()
+	if !r.poolDirty && time.Since(r.lastBuild) < delay {
 		return r.poolCache, nil
 	}
 
 	now := time.Now()
 	r.poolCache = r.poolCache[:0]
 	for _, p := range r.proxies {
-		if p.eligible(now) {
+		if p.eligible(now, delay) {
 			r.poolCache = append(r.poolCache, p)
 		}
 	}
@@ -134,7 +140,7 @@ func (r *Rotator) Next() (*Proxy, error) {
 	}
 
 	// Stay on current proxy if requested and it has not died since.
-	if r.current != nil && r.current.eligible(time.Now()) && (r.requestsPer == -1 || r.counter < r.requestsPer) {
+	if r.current != nil && r.current.eligible(time.Now(), r.ReviveDelay()) && (r.requestsPer == -1 || r.counter < r.requestsPer) {
 		r.counter++
 		return r.current, nil
 	}

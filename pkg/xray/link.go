@@ -15,23 +15,28 @@ type XrayOutbound struct {
 	Tag            string         `json:"tag,omitempty"`
 	Settings       map[string]any `json:"settings"`
 	StreamSettings map[string]any `json:"streamSettings,omitempty"`
-	Mux            map[string]any `json:"mux,omitempty"`
+}
+
+// hasPrefixFold reports whether s starts with prefix, case-insensitively
+// (share links in the wild carry uppercase schemes like VLESS://).
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 func ParseLink(link string) (*XrayOutbound, error) {
 	link = strings.TrimSpace(link)
 	switch {
-	case strings.HasPrefix(link, "vmess://"):
+	case hasPrefixFold(link, "vmess://"):
 		return parseVmess(link)
-	case strings.HasPrefix(link, "vless://"):
+	case hasPrefixFold(link, "vless://"):
 		return parseVless(link)
-	case strings.HasPrefix(link, "trojan://"):
+	case hasPrefixFold(link, "trojan://"):
 		return parseTrojan(link)
-	case strings.HasPrefix(link, "ss://"):
+	case hasPrefixFold(link, "ss://"):
 		return parseShadowsocks(link)
-	case strings.HasPrefix(link, "hysteria2://"), strings.HasPrefix(link, "hy2://"):
+	case hasPrefixFold(link, "hysteria2://"), hasPrefixFold(link, "hy2://"):
 		return parseHysteria2(link)
-	case strings.HasPrefix(link, "wireguard://"), strings.HasPrefix(link, "wg://"):
+	case hasPrefixFold(link, "wireguard://"), hasPrefixFold(link, "wg://"):
 		return parseWireguard(link)
 	default:
 		return nil, fmt.Errorf("unsupported link scheme")
@@ -39,7 +44,7 @@ func ParseLink(link string) (*XrayOutbound, error) {
 }
 
 func parseVmess(link string) (*XrayOutbound, error) {
-	b64 := strings.TrimPrefix(link, "vmess://")
+	b64 := link[len("vmess://"):]
 	raw, err := base64.StdEncoding.DecodeString(padBase64(b64))
 	if err != nil {
 		raw, err = base64.RawURLEncoding.DecodeString(b64)
@@ -251,7 +256,7 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 		remark, _ = url.QueryUnescape(link[i+1:])
 		link = link[:i]
 	}
-	core := strings.TrimPrefix(link, "ss://")
+	core := link[len("ss://"):]
 
 	var userInfo, hp string
 	if at := strings.Index(core, "@"); at >= 0 {

@@ -33,10 +33,12 @@ type entry struct {
 }
 
 type runningBatch struct {
-	entries []*entry
-	cmd     *exec.Cmd
-	done    chan struct{}
-	tmpDir  string
+	entries   []*entry
+	cmd       *exec.Cmd
+	done      chan struct{}
+	tmpDir    string
+	crashes   int       // consecutive fast crashes inherited from predecessors
+	startedAt time.Time // when this process started (for crash-window reset)
 }
 
 type Manager struct {
@@ -47,9 +49,11 @@ type Manager struct {
 	batches   []*runningBatch
 	usedPorts map[int]struct{}
 	stopped   atomic.Bool
+	// Restart tuning, set at construction (before any goroutine starts):
+	restartBackoff time.Duration
+	crashLimit     int           // fast crashes tolerated before giving up
+	crashWindow    time.Duration // a process living this long resets the count
 }
-
-var restartBackoff = 300 * time.Millisecond
 
 // Every outbound HTTP call (version fetch, downloads, checksum fetch) goes
 // through this client so a stalled GitHub cannot hang startup forever.
@@ -83,7 +87,12 @@ func (w *cappedWriter) String() string {
 // ponytail: fixed 100 inbounds per xray process; raise if xray handles bigger single configs reliably
 
 func NewManager() *Manager {
-	return &Manager{usedPorts: make(map[int]struct{})}
+	return &Manager{
+		usedPorts:      make(map[int]struct{}),
+		restartBackoff: 300 * time.Millisecond,
+		crashLimit:     5,
+		crashWindow:    10 * time.Minute,
+	}
 }
 
 func executableFile(p string) bool {
@@ -123,6 +132,19 @@ func (m *Manager) findXrayBin() (string, error) {
 	return m.downloadXray()
 }
 
+// Pinned Xray release and per-arch zip SHA256 (from the release .dgst
+// files). Bump deliberately: update both together, after checking the new
+// release. A checksum fetched from the same origin as the binary proves
+// nothing if that origin is compromised, so the expected values live here.
+const pinnedXrayVersion = "v26.11.9"
+
+var pinnedXraySHA256 = map[string]string{
+	"64":        "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+	"arm64-v8a": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+	"32":        "225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d",
+	"arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
+}
+
 func (m *Manager) downloadXray() (string, error) {
 	binDir := filepath.Join(os.Getenv("HOME"), ".local", "bin")
 	if err := os.MkdirAll(binDir, 0755); err != nil {
@@ -130,20 +152,19 @@ func (m *Manager) downloadXray() (string, error) {
 	}
 	target := filepath.Join(binDir, "xray")
 
-	version, err := fetchLatestXrayVersion()
-	if err != nil {
-		return "", fmt.Errorf("fetch latest xray version: %w", err)
-	}
-
 	archStr, err := archString()
 	if err != nil {
 		return "", err
 	}
+	expectedSHA256, ok := pinnedXraySHA256[archStr]
+	if !ok {
+		return "", fmt.Errorf("no pinned xray checksum for arch %s", archStr)
+	}
 
 	url := fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/%s/Xray-linux-%s.zip",
-		version, archStr)
+		pinnedXrayVersion, archStr)
 
-	fmt.Fprintf(os.Stderr, "Downloading xray %s (linux-%s)...\n", version, archStr)
+	fmt.Fprintf(os.Stderr, "Downloading xray %s (linux-%s)...\n", pinnedXrayVersion, archStr)
 
 	// Download/extract to unique temp files, then rename into place, so two
 	// first-runs racing each other cannot corrupt a half-written binary.
@@ -159,8 +180,7 @@ func (m *Manager) downloadXray() (string, error) {
 		return "", fmt.Errorf("download xray: %w", err)
 	}
 
-	dgstURL := url + ".dgst"
-	if err := verifySHA256(tmpZip, dgstURL); err != nil {
+	if err := verifySHA256(tmpZip, expectedSHA256); err != nil {
 		return "", fmt.Errorf("verify xray zip: %w", err)
 	}
 
@@ -187,39 +207,8 @@ func (m *Manager) downloadXray() (string, error) {
 	return target, nil
 }
 
-func verifySHA256(filePath, dgstURL string) error {
-	resp, err := httpClient.Get(dgstURL)
-	if err != nil {
-		return fmt.Errorf("fetch dgst: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("fetch dgst: http %s", resp.Status)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("read dgst: %w", err)
-	}
-	expected := ""
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToUpper(line), "SHA2-256=") || strings.HasPrefix(strings.ToUpper(line), "SHA256=") || strings.HasPrefix(strings.ToUpper(line), "SHA2=") {
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				expected = strings.TrimSpace(parts[1])
-				break
-			}
-		}
-	}
-	if expected == "" {
-		parts := strings.Fields(string(body))
-		if len(parts) > 0 {
-			expected = parts[0]
-		}
-	}
-	if expected == "" {
-		return fmt.Errorf("no sha256 found in dgst file")
-	}
+// verifySHA256 checks a downloaded file against its pinned expected hash.
+func verifySHA256(filePath, expected string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -234,36 +223,6 @@ func verifySHA256(filePath, dgstURL string) error {
 		return fmt.Errorf("sha256 mismatch: got %s, want %s", sum, expected)
 	}
 	return nil
-}
-
-func fetchLatestXrayVersion() (string, error) {
-	return fetchLatestXrayVersionFrom("https://api.github.com/repos/XTLS/Xray-core/releases/latest")
-}
-
-func fetchLatestXrayVersionFrom(apiURL string) (string, error) {
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("github api: %s", resp.Status)
-	}
-	var release struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return "", err
-	}
-	if release.TagName == "" {
-		return "", fmt.Errorf("empty tag_name")
-	}
-	return release.TagName, nil
 }
 
 func httpDownloadFile(url, dest string) error {
@@ -357,22 +316,6 @@ func (m *Manager) AddOutbound(ob *XrayOutbound) (*Instance, error) {
 	return &Instance{Port: port, Tag: tag}, nil
 }
 
-func (m *Manager) usedPortsSnapshot() map[int]struct{} {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make(map[int]struct{}, len(m.usedPorts))
-	for p := range m.usedPorts {
-		out[p] = struct{}{}
-	}
-	return out
-}
-
-func (m *Manager) batchesSnapshot() []*runningBatch {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]*runningBatch(nil), m.batches...)
-}
-
 func (m *Manager) Start() error {
 	m.mu.Lock()
 	if len(m.entries) == 0 {
@@ -420,6 +363,10 @@ func (m *Manager) Start() error {
 }
 
 func (m *Manager) startBatch(bin string, batch []*entry) error {
+	return m.startBatchCrashes(bin, batch, 0)
+}
+
+func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) error {
 	// One bad link (e.g. fragment mask xray rejects) kills the whole batch
 	// config, so quarantine poisons via `xray -test` before starting.
 	batch = m.quarantine(bin, batch)
@@ -474,7 +421,7 @@ func (m *Manager) startBatch(bin string, batch []*entry) error {
 		return err
 	}
 
-	rb := &runningBatch{entries: batch, cmd: cmd, done: done, tmpDir: tmpDir}
+	rb := &runningBatch{entries: batch, cmd: cmd, done: done, tmpDir: tmpDir, crashes: crashes, startedAt: time.Now()}
 	m.mu.Lock()
 	if m.stopped.Load() {
 		m.mu.Unlock()
@@ -492,6 +439,8 @@ func (m *Manager) startBatch(bin string, batch []*entry) error {
 
 // watchBatch restarts a batch whose xray process died on its own. StopAll
 // sets stopped first, so deliberate shutdown kills are not restarted.
+// A process that keeps dying quickly counts toward crashLimit; past it,
+// the batch is abandoned (and logged) instead of looping forever.
 func (m *Manager) watchBatch(rb *runningBatch) {
 	<-rb.done
 	if m.stopped.Load() {
@@ -502,18 +451,26 @@ func (m *Manager) watchBatch(rb *runningBatch) {
 	m.mu.Unlock()
 	os.RemoveAll(rb.tmpDir)
 
+	crashes := rb.crashes
+	if time.Since(rb.startedAt) < m.crashWindow {
+		crashes++
+	} else {
+		crashes = 0
+	}
+	if crashes > m.crashLimit {
+		fmt.Fprintf(os.Stderr, "xray batch (%d proxies) crashed %d times within %s, giving up\n", len(rb.entries), crashes, m.crashWindow)
+		return
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		time.Sleep(restartBackoff << attempt)
+		time.Sleep(m.restartBackoff << attempt)
 		if m.stopped.Load() {
 			return
 		}
-		if err := m.startBatch(m.binPath, rb.entries); err == nil {
+		if err := m.startBatchCrashes(m.binPath, rb.entries, crashes); err == nil {
 			return
 		}
 	}
-	if m.Verbose {
-		fmt.Fprintf(os.Stderr, "Warning: xray batch (%d proxies) did not restart\n", len(rb.entries))
-	}
+	fmt.Fprintf(os.Stderr, "Warning: xray batch (%d proxies) did not restart\n", len(rb.entries))
 }
 
 func filterBatches(in []*runningBatch, drop *runningBatch) []*runningBatch {
@@ -646,13 +603,20 @@ func findFreePort(used map[int]struct{}) (int, error) {
 			return port, nil
 		}
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	// Fallback: ephemeral port, but still marked used so it cannot be
+	// handed out twice before xray binds it.
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		if _, taken := used[port]; !taken {
+			used[port] = struct{}{}
+			return port, nil
+		}
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port, nil
 }
 
 // quarantine drops entries xray refuses to load. The whole batch is tested
