@@ -30,7 +30,7 @@ curl --socks5 localhost:33333 https://icanhazip.com
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-listen` | `127.0.0.1:33333` | SOCKS5 listen address (loopback by default; pass `:33333` to expose it, e.g. in a container — there is no auth) |
-| `-proxies` | | Comma-separated proxy list |
+| `-proxies` | | Comma-separated proxy list (links containing commas, e.g. wireguard `allowedips` or vless `alpn`, must go in `-proxy-file`) |
 | `-proxy-file` | | Proxy list file (one per line, watched and hot-reloaded) |
 | `-strategy` | `sequential` | `sequential` or `random` |
 | `-skip-dead` | `false` | Skip dead proxies instead of retrying |

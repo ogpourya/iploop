@@ -36,7 +36,7 @@ func parse(fs *flag.FlagSet, args []string) (*Config, error) {
 	fs.StringVar(&cfg.ListenAddr, "listen", "127.0.0.1:33333", "Listen address")
 	fs.StringVar(&cfg.ProxyFile, "proxy-file", "", "Path to proxy list file")
 	var proxyList string
-	fs.StringVar(&proxyList, "proxies", "", "Comma-separated proxy list")
+	fs.StringVar(&proxyList, "proxies", "", "Comma-separated proxy list (links containing commas must go in -proxy-file)")
 	var strategy string
 	fs.StringVar(&strategy, "strategy", "sequential", "Rotation strategy: random or sequential")
 	fs.BoolVar(&cfg.SkipDead, "skip-dead", false, "Skip dead proxies (default: keep using them)")

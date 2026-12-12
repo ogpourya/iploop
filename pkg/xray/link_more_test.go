@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -158,5 +159,23 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if ob.StreamSettings["security"] != "tls" {
 		t.Fatalf("trojan default security = %v, want tls", ob.StreamSettings["security"])
+	}
+}
+
+func TestParseLinkErrorsHideCredentials(t *testing.T) {
+	cases := []struct{ link, secret string }{
+		{"vless://11111111-2222-3333-4444-555555555555@ho%zzst:443?security=none", "11111111-2222-3333-4444-555555555555"},
+		{"trojan://s3cr3tpass@ho%zzst:443", "s3cr3tpass"},
+		{"hysteria2://s3cr3tpass@ho%zzst:443", "s3cr3tpass"},
+		{"wireguard://s3cr3tKey@ho%zzst:51820?publickey=abc", "s3cr3tKey"},
+	}
+	for _, c := range cases {
+		_, err := ParseLink(c.link)
+		if err == nil {
+			t.Fatalf("%s: want error", c.link[:12])
+		}
+		if strings.Contains(err.Error(), c.secret) {
+			t.Fatalf("%s: error leaks credential: %q", c.link[:12], err)
+		}
 	}
 }

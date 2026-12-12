@@ -35,8 +35,19 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Test
-        run: go test ./...
+      - name: Install xray (integration tests need a real binary)
+        run: |
+          set -euo pipefail
+          # Keep version + checksum in sync with pinnedXraySHA256 in pkg/xray/manager.go.
+          mkdir -p "$HOME/.local/bin" /tmp/xray-bin
+          curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  /tmp/xray.zip" | sha256sum -c -
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/xray.zip').extract('xray', '/tmp/xray-bin')"
+          install -m 0755 /tmp/xray-bin/xray "$HOME/.local/bin/xray"
+          xray version
+
+      - name: Test (race detector + real xray integration)
+        run: go test -race ./...
 
       - name: Build
         run: |

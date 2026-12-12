@@ -359,3 +359,108 @@ func TestDialSOCKS5IPv6Target(t *testing.T) {
 	conn.Close()
 	_ = strconv.Itoa
 }
+
+// startFakeHTTPProxy reads one CONNECT request and replies with statusLine.
+func startFakeHTTPProxy(t *testing.T, statusLine string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				c.Write([]byte(statusLine + "\r\n\r\n"))
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestHTTPConnectBare200Accepted(t *testing.T) {
+	addr := startFakeHTTPProxy(t, "HTTP/1.1 200")
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "http://"+addr)
+	conn, err := d.Dial(context.Background(), p, "example.com:443")
+	if err != nil {
+		t.Fatalf("bare 200 (no reason phrase): %v", err)
+	}
+	conn.Close()
+}
+
+func TestDialSOCKS4aWhenNoDNS(t *testing.T) {
+	var got []byte
+	var mu sync.Mutex
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				hdr := make([]byte, 8)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				var host []byte
+				if hdr[4] == 0 && hdr[5] == 0 && hdr[6] == 0 && hdr[7] == 1 { // SOCKS4a
+					br := bufio.NewReader(c)
+					readUntilNUL := func() []byte {
+						var out []byte
+						for {
+							b, err := br.ReadByte()
+							if err != nil || b == 0 {
+								return out
+							}
+							out = append(out, b)
+						}
+					}
+					readUntilNUL() // userid (empty)
+					host = readUntilNUL()
+				}
+				mu.Lock()
+				got = append(append([]byte(nil), hdr...), host...)
+				mu.Unlock()
+				c.Write([]byte{0x00, 0x5A, 0, 0, 0, 0, 0, 0})
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	d := NewDialer(false, 2*time.Second, false, true) // noDNS=true
+	p := mustProxy(t, "socks4://"+ln.Addr().String())
+	conn, err := d.Dial(context.Background(), p, "example.com:443")
+	if err != nil {
+		t.Fatalf("socks4a dial: %v", err)
+	}
+	conn.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) < 8+len("example.com") || got[4] != 0 || got[7] != 1 {
+		t.Fatalf("socks4a header = %v, want 0.0.0.1 marker", got[:8])
+	}
+	if string(got[8:]) != "example.com" {
+		t.Fatalf("socks4a hostname = %q, want example.com", got[8:])
+	}
+}

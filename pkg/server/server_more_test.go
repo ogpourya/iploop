@@ -90,3 +90,27 @@ func TestAddConnAfterCloseRejected(t *testing.T) {
 		t.Fatal("addConn after Close returned true; late conn would escape the close snapshot")
 	}
 }
+
+func TestTargetFailureDoesNotMarkProxyDead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		line  string
+		alive bool
+	}{
+		{"503 target down", "HTTP/1.1 503 Service Unavailable", true},
+		{"407 proxy auth", "HTTP/1.1 407 Proxy Authentication Required", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := startFakeHTTPProxy(t, tc.line)
+			r, p := oneProxyRotator(t, "http://"+addr)
+			s := NewServer(r, false, 0, 2, false, true)
+			defer s.Close()
+			if _, _, err := s.connectToTarget("example.com:443"); err == nil {
+				t.Fatal("want dial error")
+			}
+			if p.IsAlive() != tc.alive {
+				t.Fatalf("%s: proxy alive=%v, want %v", tc.name, p.IsAlive(), tc.alive)
+			}
+		})
+	}
+}

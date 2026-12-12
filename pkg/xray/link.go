@@ -162,10 +162,20 @@ func parseVmess(link string) (*XrayOutbound, error) {
 	return ob, nil
 }
 
+// parseURLLink is url.Parse with the error sanitized: *url.Error echoes
+// the full link, credentials included, into logs.
+func parseURLLink(link string) (*url.URL, error) {
+	u, err := url.Parse(link)
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL")
+	}
+	return u, nil
+}
+
 // parseStreamURL parses a scheme://user@host[:port] share link and returns
 // its parts. The default port is 443 for the URL-style protocols.
 func parseStreamURL(link, scheme string) (*url.URL, string, int, url.Values, error) {
-	u, err := url.Parse(link)
+	u, err := parseURLLink(link)
 	if err != nil {
 		return nil, "", 0, nil, err
 	}
@@ -306,7 +316,7 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 }
 
 func parseHysteria2(link string) (*XrayOutbound, error) {
-	u, err := url.Parse(link)
+	u, err := parseURLLink(link)
 	if err != nil {
 		return nil, err
 	}
@@ -356,7 +366,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 }
 
 func parseWireguard(link string) (*XrayOutbound, error) {
-	u, err := url.Parse(link)
+	u, err := parseURLLink(link)
 	if err != nil {
 		return nil, err
 	}

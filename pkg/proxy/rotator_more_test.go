@@ -163,3 +163,58 @@ func TestEmptyRotatorErrors(t *testing.T) {
 		t.Fatal("empty counts must be 0")
 	}
 }
+
+func TestAllDeadRepeatedNextErrorsNotPanics(t *testing.T) {
+	for _, strategy := range []RotationStrategy{RotationSequential, RotationRandom} {
+		r := NewRotator(strategy, true, 1)
+		a := mustProxy(t, "socks5://1.1.1.1:1080")
+		r.AddProxy(a)
+		r.MarkDead(a)
+		for i := 0; i < 3; i++ {
+			if _, err := r.Next(); err != ErrAllProxiesDead {
+				t.Fatalf("strategy %v call %d: err=%v, want ErrAllProxiesDead", strategy, i, err)
+			}
+		}
+	}
+}
+
+func TestMarkAliveOnAliveProxyKeepsPoolCache(t *testing.T) {
+	r := NewRotator(RotationSequential, true, 1)
+	a := mustProxy(t, "socks5://1.1.1.1:1080")
+	b := mustProxy(t, "socks5://2.2.2.2:1080")
+	r.AddProxy(a)
+	r.AddProxy(b)
+	if _, err := r.Next(); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	built := !r.poolDirty
+	r.mu.Unlock()
+	if !built {
+		t.Fatal("pool should be built and clean after Next")
+	}
+	r.MarkAlive(a) // already alive: no transition, no invalidation
+	r.mu.Lock()
+	dirty := r.poolDirty
+	r.mu.Unlock()
+	if dirty {
+		t.Fatal("MarkAlive on an alive proxy dirtied the pool (O(n) rebuild per request)")
+	}
+	r.MarkDead(a) // real transition
+	r.mu.Lock()
+	dirty = r.poolDirty
+	r.mu.Unlock()
+	if !dirty {
+		t.Fatal("MarkDead on an alive proxy should dirty the pool")
+	}
+	if _, err := r.Next(); err != nil {
+		t.Fatal(err)
+	}
+	r.MarkDead(a) // already dead: no transition
+	r.mu.Lock()
+	dirty = r.poolDirty
+	r.mu.Unlock()
+	if dirty {
+		t.Fatal("MarkDead on an already-dead proxy dirtied the pool")
+	}
+}

@@ -43,11 +43,8 @@ type Proxy struct {
 	ProxyAuth string // precomputed "Basic ..." header, empty when credless
 	addr      string // precomputed "host:port", see Address
 
-	requests  atomic.Int64
-	failures  atomic.Int64
-	totalTime atomic.Int64
-	alive     atomic.Bool
-	deadAt    atomic.Int64 // unixnano when marked dead, 0 while alive
+	alive  atomic.Bool
+	deadAt atomic.Int64 // unixnano when marked dead, 0 while alive
 }
 
 func NewProxy(rawURL string) (*Proxy, error) {
@@ -58,7 +55,9 @@ func NewProxy(rawURL string) (*Proxy, error) {
 
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy URL: %w", err)
+		// Do not wrap: *url.Error echoes the full raw URL, credentials
+		// included, into logs.
+		return nil, fmt.Errorf("invalid proxy URL")
 	}
 
 	host := u.Hostname()
@@ -121,15 +120,6 @@ func (p *Proxy) String() string {
 // credentials, so same-host logins with different passwords stay distinct.
 func (p *Proxy) key() string {
 	return strings.ToLower(p.Type.String()) + "|" + p.addr + "|" + p.Username + "|" + p.Password
-}
-
-func (p *Proxy) RecordRequest(latency time.Duration) {
-	p.requests.Add(1)
-	p.totalTime.Add(int64(latency))
-}
-
-func (p *Proxy) RecordFailure() {
-	p.failures.Add(1)
 }
 
 func (p *Proxy) MarkDead() {

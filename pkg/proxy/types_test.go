@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"testing"
-	"time"
 )
 
 func TestNewProxyDefaults(t *testing.T) {
@@ -73,14 +72,18 @@ func contains(s, sub string) bool {
 	return false
 }
 
-func TestProxyCountersAndAlive(t *testing.T) {
-	p := mustProxy(t, "socks5://127.0.0.1:1080")
-	p.RecordRequest(10 * time.Millisecond)
-	p.RecordRequest(30 * time.Millisecond)
-	p.RecordFailure()
-	if p.requests.Load() != 2 || p.failures.Load() != 1 || p.totalTime.Load() != int64(40*time.Millisecond) {
-		t.Fatalf("counters req=%d fail=%d total=%d", p.requests.Load(), p.failures.Load(), p.totalTime.Load())
+func TestProxyURLParseErrorHidesCredentials(t *testing.T) {
+	_, err := NewProxy("http://alice:s3cr3tpass@ho%zzst:8080")
+	if err == nil {
+		t.Fatal("bad escape: want error")
 	}
+	if contains(err.Error(), "s3cr3tpass") || contains(err.Error(), "alice") {
+		t.Fatalf("error leaks credentials: %q", err)
+	}
+}
+
+func TestProxyAliveTransitions(t *testing.T) {
+	p := mustProxy(t, "socks5://127.0.0.1:1080")
 	p.MarkDead()
 	if p.IsAlive() || p.deadAt.Load() == 0 {
 		t.Fatal("MarkDead should clear alive and stamp deadAt")

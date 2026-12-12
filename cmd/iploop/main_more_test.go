@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,5 +97,56 @@ func TestReloaderApplyXrayChange(t *testing.T) {
 	}
 	if len(rl.fileXray) != 1 || len(rl.locals) != 1 {
 		t.Fatalf("state after apply: fileXray=%d locals=%d, want 1/1", len(rl.fileXray), len(rl.locals))
+	}
+}
+
+func TestFileStampPollLogsErrorOnce(t *testing.T) {
+	var buf bytes.Buffer
+	stamp := fileStamp{errOut: &buf}
+	missing := filepath.Join(t.TempDir(), "nope.txt")
+	apply := func([]string) bool { return true }
+	for i := 0; i < 3; i++ {
+		if stamp.poll(missing, apply) {
+			t.Fatal("poll on missing file returned true")
+		}
+	}
+	lines := strings.Count(strings.TrimSpace(buf.String()), "\n") + 1
+	if buf.Len() == 0 || lines != 1 {
+		t.Fatalf("3 identical poll errors logged %d lines (%q), want 1", lines, buf.String())
+	}
+}
+
+func TestReloaderRestartsWhenLocalMissing(t *testing.T) {
+	if _, err := exec.LookPath("xray"); err != nil {
+		t.Skip("no local xray binary; skipping xray reload integration")
+	}
+	r := proxy.NewRotator(proxy.RotationSequential, false, 1)
+	var mgr atomic.Pointer[xray.Manager]
+	oldMgr := xray.NewManager()
+	mgr.Store(oldMgr)
+	fakeLocal, err := proxy.NewProxy("socks5://127.0.0.1:29999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "trojan://pw@127.0.0.1:443?security=tls#reloaded"
+	rl := &reloader{
+		rotator:  r,
+		mgr:      &mgr,
+		fileXray: []string{link},
+		locals:   []*proxy.Proxy{fakeLocal}, // fronts nothing: mgr has no instances
+	}
+	if !rl.apply([]string{link}) {
+		t.Fatal("apply with dead local returned false, want restart")
+	}
+	defer func() {
+		if m := mgr.Load(); m != nil {
+			m.StopAll()
+		}
+	}()
+	if mgr.Load() == oldMgr {
+		t.Fatal("manager not swapped: dead local did not trigger restart")
+	}
+	if len(rl.locals) != 1 || rl.locals[0].Port == "29999" {
+		t.Fatalf("locals after restart = %v, want the real xray local", rl.locals)
 	}
 }

@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +15,11 @@ import (
 
 	"github.com/ogpourya/iploop/pkg/proxy"
 )
+
+// errTargetFailed marks failures caused by the target (upstream says it
+// cannot reach the destination), as opposed to failures of the proxy
+// itself. Only the latter may mark a proxy dead.
+var errTargetFailed = errors.New("target failed via proxy")
 
 type Dialer struct {
 	timeout    time.Duration
@@ -178,8 +183,15 @@ func (d *Dialer) doHTTPConnect(ctx context.Context, conn net.Conn, p *proxy.Prox
 	if err != nil {
 		return nil, err
 	}
-	if !strings.Contains(line, " 200 ") {
-		return nil, fmt.Errorf("HTTP proxy returned: %s", strings.TrimSpace(line))
+	status := ""
+	if fields := strings.Fields(line); len(fields) >= 2 {
+		status = fields[1]
+	}
+	if status != "200" {
+		if status == "407" { // proxy authentication required: proxy's fault
+			return nil, fmt.Errorf("HTTP proxy returned: %s", strings.TrimSpace(line))
+		}
+		return nil, fmt.Errorf("%w: HTTP proxy returned: %s", errTargetFailed, strings.TrimSpace(line))
 	}
 
 	// Read until empty line (end of headers)
@@ -205,39 +217,49 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 	if err != nil {
 		return nil, err
 	}
-
-	ip := net.ParseIP(host)
-	if ip != nil {
-		ip = ip.To4()
-	}
-	if ip == nil {
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("resolve failed: %s", host)
-		}
-		for _, addr := range ips {
-			if v4 := addr.To4(); v4 != nil {
-				ip = v4
-				break
-			}
-		}
-		if ip == nil {
-			return nil, fmt.Errorf("no IPv4 for %s", host)
-		}
-	}
-
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid port")
 	}
 
-	var req [9]byte
-	req[0] = 0x04
-	req[1] = 0x01
-	binary.BigEndian.PutUint16(req[2:4], uint16(port))
-	copy(req[4:8], ip)
+	// SOCKS4 needs an IPv4 literal; with noDNS the SOCKS4a form
+	// (0.0.0.1 + hostname) lets the proxy resolve instead of leaking
+	// the name to the local resolver.
+	var req []byte
+	if ip := net.ParseIP(host); ip != nil {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return nil, fmt.Errorf("no IPv4 for %s", host)
+		}
+		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)}
+		req = append(req, ip4...)
+		req = append(req, 0) // NUL-terminated empty userid
+	} else if d.noDNS {
+		req = []byte{0x04, 0x01, byte(port >> 8), byte(port), 0, 0, 0, 1}
+		req = append(req, 0) // NUL-terminated empty userid
+		req = append(req, host...)
+		req = append(req, 0)
+	} else {
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("resolve failed: %s", host)
+		}
+		var ip4 net.IP
+		for _, addr := range ips {
+			if v4 := addr.To4(); v4 != nil {
+				ip4 = v4
+				break
+			}
+		}
+		if ip4 == nil {
+			return nil, fmt.Errorf("no IPv4 for %s", host)
+		}
+		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)}
+		req = append(req, ip4...)
+		req = append(req, 0) // NUL-terminated empty userid
+	}
 
-	if _, err = conn.Write(req[:]); err != nil {
+	if _, err = conn.Write(req); err != nil {
 		return nil, err
 	}
 
@@ -247,7 +269,7 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 	}
 
 	if resp[1] != 0x5A {
-		return nil, fmt.Errorf("SOCKS4 rejected: %d", resp[1])
+		return nil, fmt.Errorf("%w: SOCKS4 rejected: %d", errTargetFailed, resp[1])
 	}
 
 	return conn, nil
@@ -349,7 +371,7 @@ func (d *Dialer) dialSOCKS5(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 	}
 
 	if hdr[1] != 0x00 {
-		return nil, fmt.Errorf("SOCKS5 failed: %d", hdr[1])
+		return nil, fmt.Errorf("%w: SOCKS5 failed: %d", errTargetFailed, hdr[1])
 	}
 
 	if err := d.consumeBoundAddr(conn, hdr[3]); err != nil {

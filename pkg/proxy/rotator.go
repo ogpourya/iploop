@@ -117,6 +117,9 @@ func (r *Rotator) getPool() ([]*Proxy, error) {
 	// delay since the last build (eligibility changes with time alone).
 	delay := r.ReviveDelay()
 	if !r.poolDirty && time.Since(r.lastBuild) < delay {
+		if len(r.poolCache) == 0 {
+			return nil, ErrAllProxiesDead
+		}
 		return r.poolCache, nil
 	}
 
@@ -192,8 +195,12 @@ func (r *Rotator) Next() (*Proxy, error) {
 
 func (r *Rotator) MarkDead(p *Proxy) {
 	r.mu.Lock()
+	wasAlive := p.IsAlive()
 	p.MarkDead()
-	if r.skipDead {
+	// Only a real transition changes the derived pool; marking an
+	// already-dead proxy dead again (every failed retry) must not force
+	// an O(n) rebuild on the next request.
+	if r.skipDead && wasAlive {
 		r.invalidateLocked()
 	}
 	r.mu.Unlock()
@@ -201,8 +208,11 @@ func (r *Rotator) MarkDead(p *Proxy) {
 
 func (r *Rotator) MarkAlive(p *Proxy) {
 	r.mu.Lock()
+	wasDead := !p.IsAlive()
 	p.MarkAlive()
-	if r.skipDead {
+	// Successful dials call this for every request; only a dead->alive
+	// transition changes pool membership.
+	if r.skipDead && wasDead {
 		r.invalidateLocked()
 	}
 	r.mu.Unlock()

@@ -5,9 +5,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -84,7 +86,6 @@ func redactProxyForLog(s string) string {
 // in its atomic pointer BEFORE calling, so the signal handler can always
 // reach it) and returns the local SOCKS5 proxies fronting each instance.
 func startXrayManager(mgr *xray.Manager, links []string, verbose bool) ([]*proxy.Proxy, error) {
-	mgr.Verbose = verbose
 	for _, link := range links {
 		ob, err := xray.ParseLink(link)
 		if err != nil {
@@ -130,9 +131,26 @@ func xraySetEqual(a, b []string) bool {
 // A stamp is recorded only after apply succeeds, so a failed reload is
 // retried on the next poll instead of being silently consumed.
 type fileStamp struct {
-	mod  time.Time
-	size int64
-	set  bool
+	mod     time.Time
+	size    int64
+	set     bool
+	lastErr string // last watch error already printed; identical repeats stay silent
+	errOut  io.Writer
+}
+
+// logOnce prints a watch error only when it differs from the last one, so
+// a permanently missing/broken file does not grow the log every 2s.
+func (s *fileStamp) logOnce(format string, err error) {
+	msg := fmt.Sprintf(format, err)
+	if msg == s.lastErr {
+		return
+	}
+	s.lastErr = msg
+	out := s.errOut
+	if out == nil {
+		out = os.Stderr
+	}
+	fmt.Fprintln(out, msg)
 }
 
 func (s *fileStamp) mark(st os.FileInfo) {
@@ -146,16 +164,17 @@ func (s *fileStamp) mark(st os.FileInfo) {
 func (s *fileStamp) poll(path string, apply func(lines []string) bool) bool {
 	st, err := os.Stat(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "proxy file: %v (keeping current proxies)\n", err)
+		s.logOnce("proxy file: %v (keeping current proxies)", err)
 		return false
 	}
+	s.lastErr = ""
 	if s.set && st.ModTime().Equal(s.mod) && st.Size() == s.size {
 		return false
 	}
 	time.Sleep(100 * time.Millisecond) // let writers finish
 	lines, err := readLines(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "proxy file reload: %v (keeping current proxies)\n", err)
+		s.logOnce("proxy file reload: %v (keeping current proxies)", err)
 		return false
 	}
 	if !apply(lines) {
@@ -197,12 +216,37 @@ type reloader struct {
 	verbose   bool
 }
 
+// localsHealthy reports whether every local xray proxy still fronts a
+// running instance. A batch abandoned after repeated crashes (or stopped
+// any other way) makes this false, which forces the restart path on the
+// next reload even when the xray link set itself is unchanged.
+func (rl *reloader) localsHealthy() bool {
+	m := rl.mgr.Load()
+	if m == nil {
+		return len(rl.locals) == 0
+	}
+	ports := make(map[int]struct{})
+	for _, inst := range m.Instances() {
+		ports[inst.Port] = struct{}{}
+	}
+	for _, p := range rl.locals {
+		port, err := strconv.Atoi(p.Port)
+		if err != nil {
+			return false
+		}
+		if _, ok := ports[port]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // apply applies one version of the proxy file. It returns false when an
 // xray restart failed, in which case the previous proxy set (and manager
 // pointer) are left untouched; the watcher retries on the next poll.
 func (rl *reloader) apply(lines []string) bool {
 	newPlain, newXray := splitLines(lines)
-	if xraySetEqual(newXray, rl.fileXray) {
+	if xraySetEqual(newXray, rl.fileXray) && rl.localsHealthy() {
 		rl.fileXray = newXray
 		rl.rotator.ReplaceAll(joinProxies(rl.flagPlain, newPlain, rl.locals))
 		fmt.Fprintf(os.Stderr, "proxy file reloaded: %d proxies\n", rl.rotator.Count())

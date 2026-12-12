@@ -44,7 +44,6 @@ type runningBatch struct {
 type Manager struct {
 	mu        sync.Mutex
 	binPath   string
-	Verbose   bool // ponytail: warnings only with -v; quiet by default
 	entries   []*entry
 	batches   []*runningBatch
 	startWg   sync.WaitGroup // in-flight launches; StopAll waits for them
@@ -96,6 +95,18 @@ func NewManager() *Manager {
 	}
 }
 
+// xrayCachePath returns ~/.local/bin/xray via the OS user home directory
+// (HOME on Unix, %USERPROFILE% on Windows). ok is false when no home
+// directory can be determined, so callers never fall back to a
+// cwd-relative ".local/bin/xray".
+func xrayCachePath() (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", false
+	}
+	return filepath.Join(home, ".local", "bin", "xray"), true
+}
+
 func executableFile(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir() && info.Mode().Perm()&0111 != 0
@@ -118,8 +129,7 @@ func (m *Manager) lookupXray() (string, bool) {
 			return p, true
 		}
 	}
-	cachePath := filepath.Join(os.Getenv("HOME"), ".local", "bin", "xray")
-	if executableFile(cachePath) {
+	if cachePath, ok := xrayCachePath(); ok && executableFile(cachePath) {
 		m.binPath = cachePath
 		return cachePath, true
 	}
@@ -147,11 +157,17 @@ var pinnedXraySHA256 = map[string]string{
 }
 
 func (m *Manager) downloadXray() (string, error) {
-	binDir := filepath.Join(os.Getenv("HOME"), ".local", "bin")
+	if runtime.GOOS != "linux" {
+		return "", fmt.Errorf("xray auto-download only supports Linux; install xray manually")
+	}
+	target, ok := xrayCachePath()
+	if !ok {
+		return "", fmt.Errorf("cannot determine home directory for xray download")
+	}
+	binDir := filepath.Dir(target)
 	if err := os.MkdirAll(binDir, 0755); err != nil {
 		return "", fmt.Errorf("create %s: %w", binDir, err)
 	}
-	target := filepath.Join(binDir, "xray")
 
 	archStr, err := archString()
 	if err != nil {
@@ -338,9 +354,7 @@ func (m *Manager) Start() error {
 	for i := 0; i < len(entries); i += batchSize {
 		batch := entries[i:min(i+batchSize, len(entries))]
 		if err := m.startBatch(bin, batch); err != nil {
-			if m.Verbose {
-				fmt.Fprintf(os.Stderr, "Warning: xray batch %d-%d failed: %v\n", i, i+len(batch), err)
-			}
+			fmt.Fprintf(os.Stderr, "Warning: xray batch %d-%d failed: %v\n", i, i+len(batch), err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -657,7 +671,7 @@ func (m *Manager) quarantine(bin string, batch []*entry) []*entry {
 			defer func() { <-sem }()
 			if err := testConfig(bin, []*entry{e}); err == nil {
 				ok[i] = true
-			} else if m.Verbose {
+			} else {
 				fmt.Fprintf(os.Stderr, "Warning: dropping invalid xray config (tag %q)\n", e.tag)
 			}
 		}(i, e)

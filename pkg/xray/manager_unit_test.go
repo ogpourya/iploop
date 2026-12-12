@@ -349,3 +349,13 @@ func (m *Manager) batchesSnapshot() []*runningBatch {
 	defer m.mu.Unlock()
 	return append([]*runningBatch(nil), m.batches...)
 }
+
+func TestXrayCachePathHomeUnset(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("HOME semantics differ off Linux")
+	}
+	t.Setenv("HOME", "")
+	if p, ok := xrayCachePath(); ok {
+		t.Fatalf("HOME unset: got %q, want no cache path", p)
+	}
+}

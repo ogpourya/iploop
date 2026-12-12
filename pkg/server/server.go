@@ -211,9 +211,6 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 
 	if err != nil {
 		s.stats.FailedRequests.Add(1)
-		if usedProxy != nil {
-			usedProxy.RecordFailure()
-		}
 		s.sendReply(conn, replyHostUnreach, nil)
 		return
 	}
@@ -232,7 +229,6 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 
 	s.stats.SuccessRequests.Add(1)
 	if usedProxy != nil {
-		usedProxy.RecordRequest(latency)
 		s.rotator.MarkAlive(usedProxy) // a working dial clears any dead flag
 	}
 
@@ -410,7 +406,11 @@ func (s *Server) connectToTarget(target string) (net.Conn, *proxy.Proxy, error) 
 			fmt.Fprintf(os.Stderr, "Failed to connect via proxy %s to %s: %v\n", p, target, err)
 		}
 		lastErr = err
-		s.rotator.MarkDead(p)
+		// A target-side failure (upstream reached the proxy fine but
+		// cannot reach the destination) must not poison a healthy proxy.
+		if !errors.Is(err, errTargetFailed) {
+			s.rotator.MarkDead(p)
+		}
 
 		if i < maxRetries-1 {
 			select {
