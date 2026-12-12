@@ -29,7 +29,7 @@ curl --socks5 localhost:33333 https://icanhazip.com
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-listen` | `:33333` | SOCKS5 listen address |
+| `-listen` | `127.0.0.1:33333` | SOCKS5 listen address (loopback by default; pass `:33333` to expose it, e.g. in a container — there is no auth) |
 | `-proxies` | | Comma-separated proxy list |
 | `-proxy-file` | | Proxy list file (one per line, watched and hot-reloaded) |
 | `-strategy` | `sequential` | `sequential` or `random` |
@@ -50,7 +50,7 @@ curl --socks5 localhost:33333 https://icanhazip.com
 - **SOCKS5** — `socks5://host:port`
 - **Xray** — `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `hy2://`, `wireguard://`, `wg://`
 
-Xray binary and geoip/geosite data are auto-downloaded from official repositories on first use if not found in `$PATH` or `~/.local/bin`. SHA256 checksums verified. Each link spawns an xray process with no logging, DNS through outbound, and a SOCKS5 inbound on a random port.
+The Xray binary is auto-downloaded from the official repository on first use if not found in `$PATH` or `~/.local/bin`, with its SHA256 checksum verified. Links are batched (100 per xray process) with a SOCKS5 inbound per link on a random loopback port, no logging, and DNS through the outbound.
 
 ## License
 

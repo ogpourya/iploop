@@ -221,7 +221,7 @@ func BenchmarkHTTPConnectAuth(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		c, err := d.doHTTPConnect(mustDialTCP(b, addr), p, "example.com:443")
+		c, err := d.doHTTPConnect(context.Background(), mustDialTCP(b, addr), p, "example.com:443", time.Now().Add(5*time.Second))
 		if err != nil {
 			b.Fatal(err)
 		}

@@ -1,0 +1,361 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ogpourya/iploop/pkg/proxy"
+)
+
+// startFakeSocks4 replies 0x5A to a well-formed request, records it.
+func startFakeSocks4(t *testing.T, status byte, got *[]byte, mu *sync.Mutex) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				req := make([]byte, 9)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				mu.Lock()
+				*got = append([]byte(nil), req...)
+				mu.Unlock()
+				c.Write([]byte{0x00, status, 0, 0, 0, 0, 0, 0})
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// startAuthSocks5: username/password auth, succeeds only for wantUser/wantPass.
+func startAuthSocks5(t *testing.T, wantUser, wantPass string, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				io.ReadFull(c, methods)
+				c.Write([]byte{0x05, 0x02})
+				av := make([]byte, 2)
+				if _, err := io.ReadFull(c, av); err != nil {
+					return
+				}
+				ub := make([]byte, int(av[1]))
+				io.ReadFull(c, ub)
+				pb := make([]byte, 1)
+				io.ReadFull(c, pb)
+				pw := make([]byte, int(pb[0]))
+				io.ReadFull(c, pw)
+				if string(ub) != wantUser || string(pw) != wantPass {
+					c.Write([]byte{0x01, 0x01})
+					return
+				}
+				c.Write([]byte{0x01, 0x00})
+				req := make([]byte, 4)
+				io.ReadFull(c, req)
+				switch req[3] {
+				case 0x01:
+					io.CopyN(io.Discard, c, 4)
+				case 0x03:
+					l := make([]byte, 1)
+					io.ReadFull(c, l)
+					io.CopyN(io.Discard, c, int64(l[0]))
+				case 0x04:
+					io.CopyN(io.Discard, c, 16)
+				}
+				io.CopyN(io.Discard, c, 2)
+				if delay > 0 {
+					time.Sleep(delay)
+				}
+				c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func mustProxy(t *testing.T, url string) *proxy.Proxy {
+	t.Helper()
+	p, err := proxy.NewProxy(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestDialSOCKS5Auth(t *testing.T) {
+	addr := startAuthSocks5(t, "alice", "s3cret", 0)
+	d := NewDialer(false, 2*time.Second, false, true)
+	ctx := context.Background()
+	good := mustProxy(t, "socks5://alice:s3cret@"+addr)
+	conn, err := d.Dial(ctx, good, "example.com:443")
+	if err != nil {
+		t.Fatalf("good creds: %v", err)
+	}
+	conn.Close()
+	bad := mustProxy(t, "socks5://alice:wrong@"+addr)
+	if _, err := d.Dial(ctx, bad, "example.com:443"); err == nil {
+		t.Fatal("wrong password: want auth error")
+	}
+}
+
+func TestDialContextDeadlineCoversHandshake(t *testing.T) {
+	addr := startAuthSocks5(t, "u", "p", 400*time.Millisecond) // slow connect-reply
+	d := NewDialer(false, 10*time.Second, false, true)         // stage timeout generous
+	p := mustProxy(t, "socks5://u:p@"+addr)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := d.Dial(ctx, p, "example.com:443")
+	if err == nil {
+		t.Fatal("ctx deadline 50ms vs 400ms handshake delay: want error")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("dial took %v; context deadline not honored past TCP connect", elapsed)
+	}
+}
+
+func TestDialSOCKS4(t *testing.T) {
+	var got []byte
+	var mu sync.Mutex
+	addr := startFakeSocks4(t, 0x5A, &got, &mu)
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "socks4://"+addr)
+	conn, err := d.Dial(context.Background(), p, "93.184.216.34:8080")
+	if err != nil {
+		t.Fatalf("socks4 dial: %v", err)
+	}
+	conn.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 9 || got[0] != 0x04 || got[1] != 0x01 {
+		t.Fatalf("socks4 request = %v", got)
+	}
+	port := int(got[2])<<8 | int(got[3])
+	if port != 8080 || net.IP(got[4:8]).String() != "93.184.216.34" {
+		t.Fatalf("socks4 port/ip = %d/%v", port, net.IP(got[4:8]))
+	}
+}
+
+func TestDialSOCKS4Rejected(t *testing.T) {
+	var got []byte
+	var mu sync.Mutex
+	addr := startFakeSocks4(t, 0x5B, &got, &mu)
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "socks4://"+addr)
+	if _, err := d.Dial(context.Background(), p, "127.0.0.1:443"); err == nil {
+		t.Fatal("rejected socks4 (0x5B): want error")
+	}
+}
+
+func TestHTTPConnectStatusErrors(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n"))
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "http://"+ln.Addr().String())
+	_, err = d.Dial(context.Background(), p, "example.com:443")
+	if err == nil || !strings.Contains(err.Error(), "407") {
+		t.Fatalf("407 proxy: err = %v, want mention of 407", err)
+	}
+}
+
+func TestHTTPConnectRejectsInjectedTarget(t *testing.T) {
+	var mu sync.Mutex
+	var firstLine string
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(3 * time.Second))
+				br := bufio.NewReader(c)
+				line, _ := br.ReadString('\n')
+				mu.Lock()
+				firstLine = line
+				mu.Unlock()
+				c.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "http://"+ln.Addr().String())
+	_, err = d.Dial(context.Background(), p, "example.com:443\r\nInjected: yes")
+	if err == nil {
+		t.Fatal("target with CRLF: want validation error before sending")
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if firstLine != "" {
+		t.Fatalf("upstream received injected request line %q", firstLine)
+	}
+}
+
+func TestHTTPConnectCapsHeaderFlood(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				c.Write([]byte("HTTP/1.1 200 OK\r\nX-Flood: " + strings.Repeat("x", 64*1024)))
+				io.Copy(io.Discard, c) // hold open, never newline
+			}(c)
+		}
+	}()
+	d := NewDialer(false, 30*time.Second, false, true)
+	p := mustProxy(t, "http://"+ln.Addr().String())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := d.Dial(context.Background(), p, "example.com:443")
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("header flood: want error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("header flood: dial still blocked after 3s (unbounded header read; dial timeout is 30s)")
+	}
+}
+
+func TestBufferedConnCloseWrite(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	srv := <-accepted
+	defer srv.Close()
+	bc := &bufferedConn{Conn: srv, r: bufio.NewReader(srv)}
+	if err := bc.CloseWrite(); err != nil {
+		t.Fatalf("bufferedConn.CloseWrite: %v", err)
+	}
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := client.Read(buf); err == nil {
+		t.Fatal("peer did not see EOF after CloseWrite")
+	}
+}
+
+func TestResolveHost(t *testing.T) {
+	d := NewDialer(false, time.Second, false, false)
+	ip, err := d.resolveHost(context.Background(), "127.0.0.1")
+	if err != nil || ip.String() != "127.0.0.1" {
+		t.Fatalf("ip passthrough: %v %v", ip, err)
+	}
+	if _, err := d.resolveHost(context.Background(), "localhost"); err != nil {
+		t.Fatalf("localhost: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.resolveHost(ctx, "localhost"); err == nil {
+		t.Fatal("cancelled ctx: want error")
+	}
+}
+
+func TestDialSOCKS5IPv6Target(t *testing.T) {
+	addr := startFakeSocks5(t)
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "socks5://"+addr)
+	conn, err := d.Dial(context.Background(), p, "[::1]:443")
+	if err != nil {
+		t.Fatalf("ipv6 target dial: %v", err)
+	}
+	conn.Close()
+	_ = strconv.Itoa
+}

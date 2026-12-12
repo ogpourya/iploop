@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ogpourya/iploop/pkg/proxy"
@@ -15,7 +16,7 @@ type Config struct {
 	ProxyList      []string
 	Strategy       proxy.RotationStrategy
 	SkipDead       bool
-	RequestsPer    int // 0 means rotate every request, -1 means 'auto' (don't rotate if alive)
+	RequestsPer    int // -1 means 'auto' (stay until the proxy dies)
 	TrustProxy     bool
 	RetryDelay     int // Milliseconds to wait between retries
 	DialTimeout    int // Seconds for proxy dial timeout
@@ -24,45 +25,67 @@ type Config struct {
 	NoDNS          bool
 }
 
-func Parse() *Config {
+func Parse() (*Config, error) {
+	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	return parse(fs, os.Args[1:])
+}
+
+func parse(fs *flag.FlagSet, args []string) (*Config, error) {
 	cfg := &Config{}
 
-	flag.StringVar(&cfg.ListenAddr, "listen", ":33333", "Listen address")
-	flag.StringVar(&cfg.ProxyFile, "proxy-file", "", "Path to proxy list file")
+	fs.StringVar(&cfg.ListenAddr, "listen", "127.0.0.1:33333", "Listen address")
+	fs.StringVar(&cfg.ProxyFile, "proxy-file", "", "Path to proxy list file")
 	var proxyList string
-	flag.StringVar(&proxyList, "proxies", "", "Comma-separated proxy list")
+	fs.StringVar(&proxyList, "proxies", "", "Comma-separated proxy list")
 	var strategy string
-	flag.StringVar(&strategy, "strategy", "sequential", "Rotation strategy: random or sequential")
-	flag.BoolVar(&cfg.SkipDead, "skip-dead", false, "Skip dead proxies (default: keep using them)")
+	fs.StringVar(&strategy, "strategy", "sequential", "Rotation strategy: random or sequential")
+	fs.BoolVar(&cfg.SkipDead, "skip-dead", false, "Skip dead proxies (default: keep using them)")
 	var requestsPer string
-	flag.StringVar(&requestsPer, "requests-per-proxy", "1", "Number of requests per proxy before rotation (default: 1, 'auto' to stay on same proxy as long as it is alive)")
-	flag.BoolVar(&cfg.TrustProxy, "trust-proxy", true, "Trust HTTPS proxy certificates (skip TLS verification)")
-	flag.IntVar(&cfg.RetryDelay, "retry-delay", 100, "Delay in milliseconds between retries")
-	flag.IntVar(&cfg.DialTimeout, "dial-timeout", 5, "Timeout in seconds for proxy connections")
-	flag.BoolVar(&cfg.MetricsEnabled, "metrics", true, "Enable terminal metrics")
-	flag.BoolVar(&cfg.Verbose, "v", false, "Verbose logging")
-	flag.BoolVar(&cfg.NoDNS, "no-dns", true, "Skip local DNS resolution; pass hostnames as-is to upstream proxies")
+	fs.StringVar(&requestsPer, "requests-per-proxy", "1", "Number of requests per proxy before rotation (default: 1, 'auto' to stay on same proxy as long as it is alive)")
+	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", false, "Trust HTTPS proxy certificates (skip TLS verification)")
+	fs.IntVar(&cfg.RetryDelay, "retry-delay", 100, "Delay in milliseconds between retries")
+	fs.IntVar(&cfg.DialTimeout, "dial-timeout", 5, "Timeout in seconds for proxy connections")
+	fs.BoolVar(&cfg.MetricsEnabled, "metrics", true, "Enable terminal metrics")
+	fs.BoolVar(&cfg.Verbose, "v", false, "Verbose logging")
+	fs.BoolVar(&cfg.NoDNS, "no-dns", true, "Skip local DNS resolution; pass hostnames as-is to upstream proxies")
 
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
 
 	if proxyList != "" {
 		cfg.ProxyList = strings.Split(proxyList, ",")
 	}
 
-	cfg.Strategy = proxy.ParseRotationStrategy(strategy)
+	switch strategy {
+	case "sequential", "seq":
+		cfg.Strategy = proxy.RotationSequential
+	case "random":
+		cfg.Strategy = proxy.RotationRandom
+	default:
+		return nil, fmt.Errorf("unknown -strategy %q (want sequential or random)", strategy)
+	}
 
 	if requestsPer == "auto" {
 		cfg.RequestsPer = -1
 	} else {
-		fmt.Sscanf(requestsPer, "%d", &cfg.RequestsPer)
-		if cfg.RequestsPer < 1 {
-			cfg.RequestsPer = 1
+		n, err := strconv.Atoi(requestsPer)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("invalid -requests-per-proxy %q (want a positive number or 'auto')", requestsPer)
 		}
+		cfg.RequestsPer = n
+	}
+
+	if cfg.DialTimeout < 1 {
+		return nil, fmt.Errorf("invalid -dial-timeout %d (want >= 1 second)", cfg.DialTimeout)
+	}
+	if cfg.RetryDelay < 0 {
+		return nil, fmt.Errorf("invalid -retry-delay %d (want >= 0 milliseconds)", cfg.RetryDelay)
 	}
 
 	if cfg.ProxyFile == "" {
 		cfg.ProxyFile = os.Getenv("IPLOOP_PROXY_FILE")
 	}
 
-	return cfg
+	return cfg, nil
 }

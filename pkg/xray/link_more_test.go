@@ -1,0 +1,145 @@
+package xray
+
+import (
+	"encoding/base64"
+	"testing"
+)
+
+func TestParseShadowsocksPlainUserinfo(t *testing.T) {
+	ob, err := ParseLink("ss://aes-256-gcm:pw123@example.com:8388#my-ss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := ob.Settings["servers"].([]any)[0].(map[string]any)
+	if srv["method"] != "aes-256-gcm" || srv["password"] != "pw123" || srv["port"] != 8388 {
+		t.Fatalf("servers = %v", srv)
+	}
+	if ob.Tag != "my-ss" {
+		t.Fatalf("tag = %q", ob.Tag)
+	}
+}
+
+func TestParseShadowsocksLegacy(t *testing.T) {
+	inner := base64.StdEncoding.EncodeToString([]byte("aes-128-gcm:legacypw@example.com:443"))
+	ob, err := ParseLink("ss://" + inner + "#legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := ob.Settings["servers"].([]any)[0].(map[string]any)
+	if srv["method"] != "aes-128-gcm" || srv["password"] != "legacypw" || srv["address"] != "example.com" {
+		t.Fatalf("servers = %v", srv)
+	}
+}
+
+func TestParseLinkErrors(t *testing.T) {
+	bad := []string{
+		"https://example.com",
+		"vless://uuid@host:abc?security=tls#x",        // non-numeric port
+		"vless://uuid@:443?security=tls#x",            // empty host
+		"vless://host:443?security=tls#x",             // missing id
+		"trojan://host:443#x",                         // missing password
+		"ss://YWVzLTI1Ni1nY206cHc=@example.com:abc#x", // bad ss port
+		"ss://YWVzLTI1Ni1nY206cHc=@:8388#x",           // empty ss host
+		"vmess://e30=",                                // {} -> no add/port
+		"hysteria2://pw@host:99999#x",                 // port out of range
+		"wireguard://host:51820#x",                    // missing secret key
+	}
+	for _, link := range bad {
+		if _, err := ParseLink(link); err == nil {
+			t.Fatalf("ParseLink(%q): want error", link)
+		}
+	}
+}
+
+func TestParseVlessRealityAndGRPC(t *testing.T) {
+	ob, err := ParseLink("vless://uuid@host:443?encryption=none&security=reality&type=grpc&pbk=PUBKEY&sid=ab12&sni=www.example.com&serviceName=svc&mode=multi#r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := ob.StreamSettings["realitySettings"].(map[string]any)
+	if re["publicKey"] != "PUBKEY" || re["shortId"] != "ab12" || re["serverName"] != "www.example.com" {
+		t.Fatalf("reality = %v", re)
+	}
+	gs := ob.StreamSettings["grpcSettings"].(map[string]any)
+	if gs["serviceName"] != "svc" || gs["multiMode"] != true {
+		t.Fatalf("grpc = %v", gs)
+	}
+}
+
+func TestParseHysteria2(t *testing.T) {
+	ob, err := ParseLink("hysteria2://secret@host:8443?sni=cdn.example.com&alpn=h3,h2#hy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ob.Protocol != "hysteria" {
+		t.Fatalf("protocol = %q", ob.Protocol)
+	}
+	hs := ob.StreamSettings["hysteriaSettings"].(map[string]any)
+	if hs["auth"] != "secret" {
+		t.Fatalf("hysteriaSettings = %v", hs)
+	}
+	tls := ob.StreamSettings["tlsSettings"].(map[string]any)
+	if tls["serverName"] != "cdn.example.com" {
+		t.Fatalf("tls = %v", tls)
+	}
+	if ob.Settings["port"] != 8443 {
+		t.Fatalf("port = %v", ob.Settings["port"])
+	}
+}
+
+func TestParseWireguard(t *testing.T) {
+	ob, err := ParseLink("wg://SECRETKEY@[::1]:51820?publickey=PUB&presharedkey=PSK&mtu=1280&address=10.0.0.2/32#wg1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := ob.Settings["peers"].([]any)[0].(map[string]any)
+	if peer["endpoint"] != "[::1]:51820" {
+		t.Fatalf("endpoint = %v, want [::1]:51820", peer["endpoint"])
+	}
+	if peer["publicKey"] != "PUB" || peer["preSharedKey"] != "PSK" {
+		t.Fatalf("peer = %v", peer)
+	}
+	if ob.Settings["mtu"] != 1280 {
+		t.Fatalf("mtu = %v", ob.Settings["mtu"])
+	}
+}
+
+func TestParseVmessGRPCAndXHTTP(t *testing.T) {
+	enc := base64.StdEncoding.EncodeToString([]byte(
+		`{"add":"h.example.com","port":443,"id":"uuid","net":"grpc","path":"mysvc","tls":"tls","sni":"sni.example.com","authority":"auth.example.com","type":"multi","ps":"g"}`))
+	ob, err := ParseLink("vmess://" + enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := ob.StreamSettings["grpcSettings"].(map[string]any)
+	if gs["serviceName"] != "mysvc" || gs["authority"] != "auth.example.com" || gs["multiMode"] != true {
+		t.Fatalf("grpc = %v", gs)
+	}
+	enc2 := base64.StdEncoding.EncodeToString([]byte(
+		`{"add":"h.example.com","port":443,"id":"uuid","net":"xhttp","path":"/xh","host":"xh.example.com","mode":"stream-one","tls":"tls","ps":"x"}`))
+	ob2, err := ParseLink("vmess://" + enc2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xh := ob2.StreamSettings["xhttpSettings"].(map[string]any)
+	if xh["path"] != "/xh" || xh["mode"] != "stream-one" {
+		t.Fatalf("xhttp = %v", xh)
+	}
+}
+
+func TestParseDefaults(t *testing.T) {
+	ob, err := ParseLink("vless://uuid@host?security=none#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ob.Settings["port"] != 443 {
+		t.Fatalf("default vless port = %v, want 443", ob.Settings["port"])
+	}
+	ob, err = ParseLink("trojan://pw@host#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ob.StreamSettings["security"] != "tls" {
+		t.Fatalf("trojan default security = %v, want tls", ob.StreamSettings["security"])
+	}
+}

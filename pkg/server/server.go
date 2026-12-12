@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,14 +37,10 @@ type Stats struct {
 	FailedRequests  atomic.Int64
 }
 
-type ProxyDialer interface {
-	Dial(ctx context.Context, p *proxy.Proxy, target string) (net.Conn, error)
-}
-
 type Server struct {
 	listener   net.Listener
 	rotator    *proxy.Rotator
-	dialer     ProxyDialer
+	dialer     *Dialer
 	stats      *Stats
 	retryDelay time.Duration
 	bufPool    sync.Pool
@@ -52,6 +49,8 @@ type Server struct {
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	verbose    bool
+	mu         sync.Mutex
+	conns      map[net.Conn]struct{} // live client + target conns, closed by Close
 }
 
 func NewServer(rotator *proxy.Rotator, trustProxy bool, retryDelay int, dialTimeout int, verbose bool, noDNS bool) *Server {
@@ -76,6 +75,7 @@ func NewServer(rotator *proxy.Rotator, trustProxy bool, retryDelay int, dialTime
 		ctx:     ctx,
 		cancel:  cancel,
 		verbose: verbose,
+		conns:   make(map[net.Conn]struct{}),
 	}
 }
 
@@ -120,18 +120,49 @@ func (s *Server) Serve() error {
 	}
 }
 
+func (s *Server) addConn(c net.Conn) {
+	s.mu.Lock()
+	s.conns[c] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *Server) removeConn(c net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+}
+
+func (s *Server) activeConnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
 func (s *Server) Close() error {
 	s.cancel()
 	if s.listener != nil {
 		s.listener.Close()
+	}
+	// Close live conns so relay goroutines blocked on them can return;
+	// without this wg.Wait hangs on the first long-lived tunnel.
+	s.mu.Lock()
+	live := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		live = append(live, c)
+	}
+	s.mu.Unlock()
+	for _, c := range live {
+		c.Close()
 	}
 	s.wg.Wait()
 	return nil
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
+	s.addConn(conn)
 	defer func() {
 		conn.Close()
+		s.removeConn(conn)
 		s.stats.ActiveConns.Add(-1)
 		s.wg.Done()
 	}()
@@ -142,9 +173,11 @@ func (s *Server) handleConnection(conn net.Conn) {
 		return
 	}
 
-	target, err := s.readRequest(conn)
+	target, replyCode, err := s.readRequest(conn)
 	if err != nil {
-		s.sendReply(conn, replyGeneralFail, nil)
+		if replyCode != 0 {
+			s.sendReply(conn, replyCode, nil)
+		}
 		return
 	}
 
@@ -171,6 +204,14 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 		s.sendReply(conn, replyHostUnreach, nil)
 		return
 	}
+
+	// Relay (or the reply below) owns targetConn from here on; always close
+	// it, including when writing the success reply fails.
+	s.addConn(targetConn)
+	defer func() {
+		targetConn.Close()
+		s.removeConn(targetConn)
+	}()
 
 	s.stats.SuccessRequests.Add(1)
 	if usedProxy != nil {
@@ -201,9 +242,6 @@ func (s *Server) negotiate(conn net.Conn) error {
 		return fmt.Errorf("bad socks version")
 	}
 	nmethods := int(buf[1])
-	if nmethods > 255 {
-		return fmt.Errorf("invalid nmethods")
-	}
 	if _, err := io.ReadFull(conn, buf[:nmethods]); err != nil {
 		return err
 	}
@@ -222,53 +260,72 @@ func (s *Server) negotiate(conn net.Conn) error {
 	return fmt.Errorf("no acceptable auth")
 }
 
-func (s *Server) readRequest(conn net.Conn) (string, error) {
+// readRequest parses a SOCKS5 request. On error it returns the reply code
+// the caller should send exactly once (0 = send nothing, peer is gone).
+func (s *Server) readRequest(conn net.Conn) (string, byte, error) {
 	bufp := s.handshake.Get().(*[]byte)
 	defer s.handshake.Put(bufp)
 	buf := *bufp
 
 	if _, err := io.ReadFull(conn, buf[:4]); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if buf[0] != socks5Version {
-		return "", fmt.Errorf("bad version")
+		return "", replyGeneralFail, fmt.Errorf("bad version")
 	}
 	if buf[1] != cmdConnect {
-		s.sendReply(conn, replyCmdNotSupp, nil)
-		return "", fmt.Errorf("unsupported cmd")
+		return "", replyCmdNotSupp, fmt.Errorf("unsupported cmd")
 	}
 
 	var host string
 	switch buf[3] {
 	case addrIPv4:
 		if _, err := io.ReadFull(conn, buf[:4]); err != nil {
-			return "", err
+			return "", 0, err
 		}
 		host = net.IP(buf[:4]).String()
 	case addrDomain:
 		if _, err := io.ReadFull(conn, buf[:1]); err != nil {
-			return "", err
+			return "", 0, err
 		}
 		dlen := int(buf[0])
 		if _, err := io.ReadFull(conn, buf[:dlen]); err != nil {
-			return "", err
+			return "", 0, err
 		}
 		host = string(buf[:dlen])
+		if !validDomain(host) {
+			return "", replyAddrNotSupp, fmt.Errorf("invalid domain %q", host)
+		}
 	case addrIPv6:
 		if _, err := io.ReadFull(conn, buf[:16]); err != nil {
-			return "", err
+			return "", 0, err
 		}
 		host = net.IP(buf[:16]).String()
 	default:
-		s.sendReply(conn, replyAddrNotSupp, nil)
-		return "", fmt.Errorf("bad addr type")
+		return "", replyAddrNotSupp, fmt.Errorf("bad addr type")
 	}
 
 	if _, err := io.ReadFull(conn, buf[:2]); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	port := int(buf[0])<<8 | int(buf[1])
-	return fmt.Sprintf("%s:%d", host, port), nil
+	return net.JoinHostPort(host, strconv.Itoa(port)), 0, nil
+}
+
+// validDomain allows only hostname-safe bytes; anything else (space, CR/LF,
+// colon, slash) could break out of the CONNECT line built downstream.
+func validDomain(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (s *Server) sendReply(conn net.Conn, reply byte, addr *net.TCPAddr) error {
@@ -302,11 +359,12 @@ func (s *Server) sendReply(conn net.Conn, reply byte, addr *net.TCPAddr) error {
 }
 
 func (s *Server) connectToTarget(target string) (net.Conn, *proxy.Proxy, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	defer cancel()
 
 	maxRetries := 3
 	var lastErr error
+	var lastProxy *proxy.Proxy
 
 	for i := 0; i < maxRetries; i++ {
 		p, err := s.rotator.Next()
@@ -316,6 +374,7 @@ func (s *Server) connectToTarget(target string) (net.Conn, *proxy.Proxy, error) 
 			}
 			break
 		}
+		lastProxy = p
 
 		if s.verbose {
 			fmt.Fprintf(os.Stderr, "Trying proxy %s for %s (attempt %d/%d)\n", p, target, i+1, maxRetries)
@@ -338,13 +397,13 @@ func (s *Server) connectToTarget(target string) (net.Conn, *proxy.Proxy, error) 
 		if i < maxRetries-1 {
 			select {
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				return nil, lastProxy, ctx.Err()
 			case <-time.After(s.retryDelay):
 			}
 		}
 	}
 
-	return nil, nil, lastErr
+	return nil, lastProxy, lastErr
 }
 
 func (s *Server) relay(client, target net.Conn) {

@@ -1,14 +1,16 @@
 package proxy
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"os"
-	"strings"
 	"sync"
+	"time"
 )
+
+// shortcut: a dead proxy becomes eligible again after this long; raise/lower
+// here if real-world flapping shows the interval is wrong.
+var reviveDelay = time.Minute
 
 var ErrAllProxiesDead = errors.New("all proxies are dead")
 
@@ -47,6 +49,7 @@ type Rotator struct {
 	shuffleIdx  int
 	poolCache   []*Proxy
 	poolDirty   bool // set when membership/liveness changes; getPool rebuilds once
+	lastBuild   time.Time
 }
 
 func NewRotator(strategy RotationStrategy, skipDead bool, requestsPer int) *Rotator {
@@ -62,7 +65,7 @@ func NewRotator(strategy RotationStrategy, skipDead bool, requestsPer int) *Rota
 }
 
 func (r *Rotator) AddProxy(p *Proxy) {
-	key := p.String()
+	key := p.key()
 	r.mu.Lock()
 	if r.seen[key] {
 		r.mu.Unlock()
@@ -74,41 +77,6 @@ func (r *Rotator) AddProxy(p *Proxy) {
 	r.poolDirty = true
 	r.shuffled = nil
 	r.mu.Unlock()
-}
-
-func (r *Rotator) LoadFromFile(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if len(line) == 0 || line[0] == '#' {
-			continue
-		}
-		p, err := NewProxy(line)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Invalid proxy URL: %s: %v\n", line, err)
-			continue
-		}
-		r.AddProxy(p)
-	}
-	return scanner.Err()
-}
-
-func (r *Rotator) LoadFromStrings(urls []string) error {
-	for _, u := range urls {
-		p, err := NewProxy(u)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Invalid proxy URL: %s: %v\n", u, err)
-			continue
-		}
-		r.AddProxy(p)
-	}
-	return nil
 }
 
 func (r *Rotator) Count() int {
@@ -134,17 +102,22 @@ func (r *Rotator) getPool() ([]*Proxy, error) {
 	if !r.skipDead {
 		return r.proxies, nil
 	}
-	if !r.poolDirty {
+	// Rebuild when dirty, or when dead proxies may have crossed the revive
+	// delay since the last build (eligibility changes with time alone).
+	if !r.poolDirty && time.Since(r.lastBuild) < reviveDelay {
 		return r.poolCache, nil
 	}
 
+	now := time.Now()
 	r.poolCache = r.poolCache[:0]
 	for _, p := range r.proxies {
-		if p.IsAlive() {
+		if p.eligible(now) {
 			r.poolCache = append(r.poolCache, p)
 		}
 	}
 	r.poolDirty = false
+	r.lastBuild = now
+	r.shuffled = nil
 
 	if len(r.poolCache) == 0 {
 		return nil, ErrAllProxiesDead
@@ -160,12 +133,10 @@ func (r *Rotator) Next() (*Proxy, error) {
 		return nil, fmt.Errorf("no proxies available")
 	}
 
-	// Stay on current proxy if requested
-	if r.current != nil && (r.requestsPer == -1 || r.counter < r.requestsPer) {
-		if !r.skipDead || r.current.IsAlive() {
-			r.counter++
-			return r.current, nil
-		}
+	// Stay on current proxy if requested and it has not died since.
+	if r.current != nil && r.current.eligible(time.Now()) && (r.requestsPer == -1 || r.counter < r.requestsPer) {
+		r.counter++
+		return r.current, nil
 	}
 
 	pool, err := r.getPool()
@@ -218,6 +189,17 @@ func (r *Rotator) MarkDead(p *Proxy) {
 	r.mu.Unlock()
 }
 
+func (r *Rotator) MarkAlive(p *Proxy) {
+	r.mu.Lock()
+	p.MarkAlive()
+	if r.skipDead {
+		r.shuffled = nil
+		r.poolCache = r.poolCache[:0]
+		r.poolDirty = true
+	}
+	r.mu.Unlock()
+}
+
 // ReplaceAll swaps the proxy set in place, keeping stats/alive state for
 // survivors (matched by address). Callers keep using the same Rotator.
 func (r *Rotator) ReplaceAll(proxies []*Proxy) {
@@ -225,12 +207,12 @@ func (r *Rotator) ReplaceAll(proxies []*Proxy) {
 	defer r.mu.Unlock()
 	old := make(map[string]*Proxy, len(r.proxies))
 	for _, p := range r.proxies {
-		old[p.String()] = p
+		old[p.key()] = p
 	}
 	r.seen = make(map[string]bool, len(proxies))
 	r.proxies = r.proxies[:0]
 	for _, p := range proxies {
-		key := p.String()
+		key := p.key()
 		if r.seen[key] {
 			continue
 		}
@@ -244,7 +226,7 @@ func (r *Rotator) ReplaceAll(proxies []*Proxy) {
 	r.poolDirty = true
 	r.shuffled = nil
 	r.seqIndex = 0
-	if r.current != nil && !r.seen[r.current.String()] {
+	if r.current != nil && !r.seen[r.current.key()] {
 		r.current = nil
 		r.counter = 0
 	}

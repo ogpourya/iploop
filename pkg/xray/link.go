@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -120,6 +121,12 @@ func parseVmess(link string) (*XrayOutbound, error) {
 	}
 
 	port := num(j["port"])
+	if getString(j, "add", "") == "" {
+		return nil, fmt.Errorf("vmess missing address")
+	}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("vmess invalid port %d", port)
+	}
 	ob := &XrayOutbound{
 		Protocol: "vmess",
 		Tag:      getString(j, "ps", ""),
@@ -155,7 +162,13 @@ func parseVless(link string) (*XrayOutbound, error) {
 	}
 	id := u.User.Username()
 	host := u.Hostname()
-	port := defaultPort(u.Port(), 443)
+	if host == "" {
+		return nil, fmt.Errorf("missing host in vless link")
+	}
+	port, err := urlPort(u.Port(), 443)
+	if err != nil {
+		return nil, err
+	}
 	params := u.Query()
 	network := params.Get("type")
 	if network == "" {
@@ -198,7 +211,13 @@ func parseTrojan(link string) (*XrayOutbound, error) {
 	}
 	pw := u.User.Username()
 	host := u.Hostname()
-	port := defaultPort(u.Port(), 443)
+	if host == "" {
+		return nil, fmt.Errorf("missing host in trojan link")
+	}
+	port, err := urlPort(u.Port(), 443)
+	if err != nil {
+		return nil, err
+	}
 	params := u.Query()
 	network := params.Get("type")
 	if network == "" {
@@ -233,50 +252,42 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 		link = link[:i]
 	}
 	core := strings.TrimPrefix(link, "ss://")
-	at := strings.Index(core, "@")
-	if at >= 0 {
-		userB64 := core[:at]
-		hp := core[at+1:]
-		userInfo, err := base64DecodeFlexible(userB64)
+
+	var userInfo, hp string
+	if at := strings.Index(core, "@"); at >= 0 {
+		// SIP002: userinfo is base64(method:password), or plain method:password.
+		ui, err := base64DecodeFlexible(core[:at])
 		if err != nil {
-			userInfo = userB64
+			ui = core[:at]
 		}
-		colon := strings.LastIndex(hp, ":")
-		if colon < 0 {
-			return nil, fmt.Errorf("bad ss host:port")
+		userInfo, hp = ui, core[at+1:]
+	} else {
+		dec, err := base64DecodeFlexible(core)
+		if err != nil {
+			return nil, err
 		}
-		host := hp[:colon]
-		port, _ := strconv.Atoi(hp[colon+1:])
-		method, pass := splitMethodPass(userInfo)
-		ob := &XrayOutbound{
-			Protocol: "shadowsocks",
-			Tag:      remark,
-			Settings: map[string]any{
-				"servers": []any{
-					map[string]any{"address": host, "port": port, "password": pass, "method": method},
-				},
-			},
+		at := strings.Index(dec, "@")
+		if at < 0 {
+			return nil, fmt.Errorf("bad legacy ss")
 		}
-		return ob, nil
+		userInfo, hp = dec[:at], dec[at+1:]
 	}
-	dec, err := base64DecodeFlexible(core)
+
+	colon := strings.LastIndex(hp, ":")
+	if colon < 0 {
+		return nil, fmt.Errorf("bad ss host:port")
+	}
+	host := hp[:colon]
+	if host == "" {
+		return nil, fmt.Errorf("ss missing host")
+	}
+	port, err := urlPort(hp[colon+1:], 8388)
 	if err != nil {
 		return nil, err
 	}
-	at = strings.Index(dec, "@")
-	if at < 0 {
-		return nil, fmt.Errorf("bad legacy ss")
-	}
-	userInfo := dec[:at]
-	hp := dec[at+1:]
-	colon := strings.LastIndex(hp, ":")
-	if colon < 0 {
-		return nil, fmt.Errorf("bad legacy ss hp")
-	}
-	host := hp[:colon]
-	port, _ := strconv.Atoi(hp[colon+1:])
+	// Explicit bad ports like ":abc" error above; an empty port gets 8388.
 	method, pass := splitMethodPass(userInfo)
-	ob := &XrayOutbound{
+	return &XrayOutbound{
 		Protocol: "shadowsocks",
 		Tag:      remark,
 		Settings: map[string]any{
@@ -284,8 +295,7 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 				map[string]any{"address": host, "port": port, "password": pass, "method": method},
 			},
 		},
-	}
-	return ob, nil
+	}, nil
 }
 
 func parseHysteria2(link string) (*XrayOutbound, error) {
@@ -301,7 +311,13 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 	}
 	auth := u.User.Username()
 	host := u.Hostname()
-	port := defaultPort(u.Port(), 443)
+	if host == "" {
+		return nil, fmt.Errorf("missing host in hysteria2 link")
+	}
+	port, err := urlPort(u.Port(), 443)
+	if err != nil {
+		return nil, err
+	}
 	params := u.Query()
 
 	stream := map[string]any{
@@ -346,10 +362,13 @@ func parseWireguard(link string) (*XrayOutbound, error) {
 	secret, _ := url.QueryUnescape(u.User.Username())
 	params := u.Query()
 	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("missing host in wireguard link")
+	}
 	portStr := u.Port()
 	endpoint := host
 	if portStr != "" {
-		endpoint = host + ":" + portStr
+		endpoint = net.JoinHostPort(host, portStr)
 	}
 
 	addrRaw := firstParam(params, "address", "ip")
@@ -565,15 +584,16 @@ func decodeHash(h string) string {
 	return h
 }
 
-func defaultPort(p string, def int) int {
+// urlPort parses an explicit URL port (range-checked) or returns the default.
+func urlPort(p string, def int) (int, error) {
 	if p == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.Atoi(p)
-	if err != nil || n <= 0 {
-		return def
+	if err != nil || n < 1 || n > 65535 {
+		return 0, fmt.Errorf("invalid port %q", p)
 	}
-	return n
+	return n, nil
 }
 
 func num(v any) int {

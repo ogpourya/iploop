@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -46,6 +47,7 @@ type Proxy struct {
 	failures  atomic.Int64
 	totalTime atomic.Int64
 	alive     atomic.Bool
+	deadAt    atomic.Int64 // unixnano when marked dead, 0 while alive
 }
 
 func NewProxy(rawURL string) (*Proxy, error) {
@@ -102,7 +104,7 @@ func NewProxy(rawURL string) (*Proxy, error) {
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme: %s", u.Scheme)
 	}
-	p.addr = host + ":" + p.Port
+	p.addr = net.JoinHostPort(host, p.Port)
 
 	return p, nil
 }
@@ -112,7 +114,13 @@ func (p *Proxy) Address() string {
 }
 
 func (p *Proxy) String() string {
-	return fmt.Sprintf("%s://%s:%s", strings.ToLower(p.Type.String()), p.Host, p.Port)
+	return fmt.Sprintf("%s://%s", strings.ToLower(p.Type.String()), p.addr)
+}
+
+// key is the identity used for dedup/matching; unlike String it includes
+// credentials, so same-host logins with different passwords stay distinct.
+func (p *Proxy) key() string {
+	return strings.ToLower(p.Type.String()) + "|" + p.addr + "|" + p.Username + "|" + p.Password
 }
 
 func (p *Proxy) RecordRequest(latency time.Duration) {
@@ -125,23 +133,26 @@ func (p *Proxy) RecordFailure() {
 }
 
 func (p *Proxy) MarkDead() {
-	p.alive.Store(false)
+	if p.alive.CompareAndSwap(true, false) {
+		p.deadAt.Store(time.Now().UnixNano())
+	}
 }
 
 func (p *Proxy) MarkAlive() {
 	p.alive.Store(true)
+	p.deadAt.Store(0)
 }
 
 func (p *Proxy) IsAlive() bool {
 	return p.alive.Load()
 }
 
-func (p *Proxy) Stats() (requests, failures int64, avgLatency time.Duration) {
-	requests = p.requests.Load()
-	failures = p.failures.Load()
-	total := p.totalTime.Load()
-	if requests > 0 {
-		avgLatency = time.Duration(total / requests)
+// eligible reports whether the proxy may be picked at now: alive, or dead
+// long enough ago that a retry is due (see reviveDelay).
+func (p *Proxy) eligible(now time.Time) bool {
+	if p.alive.Load() {
+		return true
 	}
-	return
+	deadAt := p.deadAt.Load()
+	return deadAt > 0 && now.UnixNano()-deadAt >= int64(reviveDelay)
 }

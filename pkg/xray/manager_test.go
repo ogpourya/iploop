@@ -6,6 +6,7 @@ import (
 )
 
 func TestManagerBatches(t *testing.T) {
+	realXrayBin(t) // skip on machines without xray; no mid-test downloads
 	m := NewManager()
 	for i := 0; i < 250; i++ {
 		ob, err := ParseLink(fmt.Sprintf("trojan://pw@127.0.0.1:443?security=tls#n%d", i))
@@ -39,7 +40,7 @@ func TestManagerBatches(t *testing.T) {
 		}
 		seen[inst.Port] = struct{}{}
 	}
-	if len(m.cmds) != 3 {
-		t.Fatalf("want 3 xray processes, got %d", len(m.cmds))
+	if len(m.batchesSnapshot()) != 3 {
+		t.Fatalf("want 3 xray processes, got %d", len(m.batchesSnapshot()))
 	}
 }

@@ -53,15 +53,23 @@ func (d *Dialer) Dial(ctx context.Context, p *proxy.Proxy, target string) (net.C
 		return nil, err
 	}
 
+	// One deadline for the whole handshake chain (TCP + TLS + CONNECT/auth):
+	// the earlier of the caller's context deadline and our stage timeout.
+	deadline := time.Now().Add(d.timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	conn.SetDeadline(deadline)
+
 	switch p.Type {
 	case proxy.ProxyTypeHTTP:
-		return d.doHTTPConnect(conn, p, target)
+		return d.doHTTPConnect(ctx, conn, p, target, deadline)
 	case proxy.ProxyTypeHTTPS:
-		return d.dialHTTPS(conn, p, target)
+		return d.dialHTTPS(ctx, conn, p, target, deadline)
 	case proxy.ProxyTypeSOCKS4:
-		return d.dialSOCKS4(conn, p, target)
+		return d.dialSOCKS4(ctx, conn, p, target)
 	case proxy.ProxyTypeSOCKS5:
-		return d.dialSOCKS5(conn, p, target)
+		return d.dialSOCKS5(ctx, conn, p, target)
 	default:
 		conn.Close()
 		return nil, fmt.Errorf("unsupported proxy type")
@@ -77,37 +85,74 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-func (d *Dialer) dialHTTPS(conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
+// CloseWrite forwards the half-close the relay relies on; without it the
+// embedded net.Conn interface hides the underlying TLS/TCP CloseWrite.
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (d *Dialer) dialHTTPS(ctx context.Context, conn net.Conn, p *proxy.Proxy, target string, deadline time.Time) (net.Conn, error) {
 	tlsConfig := d.tlsBase.Clone()
 	tlsConfig.ServerName = p.Host
 
 	tlsConn := tls.Client(conn, tlsConfig)
-	tlsConn.SetDeadline(time.Now().Add(d.timeout))
+	tlsConn.SetDeadline(deadline)
 
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("TLS handshake failed: %w", err)
 	}
 
-	return d.doHTTPConnect(tlsConn, p, target)
+	return d.doHTTPConnect(ctx, tlsConn, p, target, deadline)
 }
 
-func (d *Dialer) doHTTPConnect(conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
+// headerLineReader reads CRLF lines with a total byte cap so a hostile or
+// broken proxy cannot make us buffer unbounded header data.
+type headerLineReader struct {
+	br        *bufio.Reader
+	remaining int
+}
+
+func (r *headerLineReader) readLine() (string, error) {
+	var line []byte
+	for {
+		frag, err := r.br.ReadSlice('\n')
+		line = append(line, frag...)
+		r.remaining -= len(frag)
+		if r.remaining < 0 {
+			return "", fmt.Errorf("proxy response headers too large")
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return string(line), err
+	}
+}
+
+func (d *Dialer) doHTTPConnect(ctx context.Context, conn net.Conn, p *proxy.Proxy, target string, deadline time.Time) (net.Conn, error) {
 	if d.verbose {
 		fmt.Fprintf(os.Stderr, "Sending HTTP CONNECT to %s for %s\n", p.Address(), target)
 	}
 	start := time.Now()
 
+	// Always split/validate: the target goes into a request line, so bytes
+	// like CR/LF must never reach it (header injection into the upstream).
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("bad CONNECT target: %w", err)
+	}
 	if !d.noDNS {
-		host, port, err := net.SplitHostPort(target)
-		if err == nil {
-			if ip, err := d.resolveHost(host); err == nil {
-				target = net.JoinHostPort(ip.String(), port)
-			} else if d.verbose {
-				fmt.Fprintf(os.Stderr, "DNS resolution failed for %s: %v, falling back to hostname\n", host, err)
-			}
+		if ip, err := d.resolveHost(ctx, host); err == nil {
+			host = ip.String()
+		} else if d.verbose {
+			fmt.Fprintf(os.Stderr, "DNS resolution failed for %s: %v, falling back to hostname\n", host, err)
 		}
 	}
+	target = net.JoinHostPort(host, port)
 
 	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
 	if p.ProxyAuth != "" {
@@ -115,15 +160,16 @@ func (d *Dialer) doHTTPConnect(conn net.Conn, p *proxy.Proxy, target string) (ne
 	}
 	req += "\r\n"
 
-	conn.SetDeadline(time.Now().Add(d.timeout))
+	conn.SetDeadline(deadline)
 	if _, err := conn.Write([]byte(req)); err != nil {
 		conn.Close()
 		return nil, err
 	}
 
 	br := bufio.NewReader(conn)
+	lr := &headerLineReader{br: br, remaining: 32 * 1024}
 	// Manual response parsing to avoid net/http overhead/buffering issues
-	line, err := br.ReadString('\n')
+	line, err := lr.readLine()
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -135,7 +181,7 @@ func (d *Dialer) doHTTPConnect(conn net.Conn, p *proxy.Proxy, target string) (ne
 
 	// Read until empty line (end of headers)
 	for {
-		line, err = br.ReadString('\n')
+		line, err = lr.readLine()
 		if err != nil {
 			conn.Close()
 			return nil, err
@@ -153,7 +199,7 @@ func (d *Dialer) doHTTPConnect(conn net.Conn, p *proxy.Proxy, target string) (ne
 	return &bufferedConn{Conn: conn, r: br}, nil
 }
 
-func (d *Dialer) dialSOCKS4(conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
+func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
 		conn.Close()
@@ -165,7 +211,7 @@ func (d *Dialer) dialSOCKS4(conn net.Conn, p *proxy.Proxy, target string) (net.C
 		ip = ip.To4()
 	}
 	if ip == nil {
-		ips, err := net.LookupIP(host)
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
 			conn.Close()
 			return nil, fmt.Errorf("resolve failed: %s", host)
@@ -194,7 +240,6 @@ func (d *Dialer) dialSOCKS4(conn net.Conn, p *proxy.Proxy, target string) (net.C
 	binary.BigEndian.PutUint16(req[2:4], uint16(port))
 	copy(req[4:8], ip)
 
-	conn.SetDeadline(time.Now().Add(d.timeout))
 	if _, err = conn.Write(req[:]); err != nil {
 		conn.Close()
 		return nil, err
@@ -215,20 +260,19 @@ func (d *Dialer) dialSOCKS4(conn net.Conn, p *proxy.Proxy, target string) (net.C
 	return conn, nil
 }
 
-func (d *Dialer) resolveHost(host string) (net.IP, error) {
+func (d *Dialer) resolveHost(ctx context.Context, host string) (net.IP, error) {
 	ip := net.ParseIP(host)
 	if ip != nil {
 		return ip, nil
 	}
-	ips, err := net.LookupIP(host)
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return nil, fmt.Errorf("resolve failed: %s", host)
 	}
 	return ips[0], nil
 }
 
-func (d *Dialer) dialSOCKS5(conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
-	conn.SetDeadline(time.Now().Add(d.timeout))
+func (d *Dialer) dialSOCKS5(ctx context.Context, conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
 
 	var methods []byte
 	if p.Username != "" {
@@ -281,7 +325,7 @@ func (d *Dialer) dialSOCKS5(conn net.Conn, p *proxy.Proxy, target string) (net.C
 	}
 
 	if !d.noDNS {
-		if ip, err := d.resolveHost(host); err == nil {
+		if ip, err := d.resolveHost(ctx, host); err == nil {
 			host = ip.String()
 		} else if d.verbose {
 			fmt.Fprintf(os.Stderr, "DNS resolution failed for %s: %v, falling back to domain name\n", host, err)
