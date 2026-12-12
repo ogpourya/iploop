@@ -78,10 +78,16 @@ func (r *Rotator) AddProxy(p *Proxy) {
 	}
 	r.seen[key] = true
 	r.proxies = append(r.proxies, p)
+	r.invalidateLocked()
+	r.mu.Unlock()
+}
+
+// invalidateLocked drops derived pool/shuffle state. Callers hold mu and
+// have just changed membership or liveness; the next getPool rebuilds.
+func (r *Rotator) invalidateLocked() {
 	r.poolCache = r.poolCache[:0]
 	r.poolDirty = true
 	r.shuffled = nil
-	r.mu.Unlock()
 }
 
 func (r *Rotator) Count() int {
@@ -188,9 +194,7 @@ func (r *Rotator) MarkDead(p *Proxy) {
 	r.mu.Lock()
 	p.MarkDead()
 	if r.skipDead {
-		r.shuffled = nil
-		r.poolCache = r.poolCache[:0]
-		r.poolDirty = true
+		r.invalidateLocked()
 	}
 	r.mu.Unlock()
 }
@@ -199,9 +203,7 @@ func (r *Rotator) MarkAlive(p *Proxy) {
 	r.mu.Lock()
 	p.MarkAlive()
 	if r.skipDead {
-		r.shuffled = nil
-		r.poolCache = r.poolCache[:0]
-		r.poolDirty = true
+		r.invalidateLocked()
 	}
 	r.mu.Unlock()
 }
@@ -228,9 +230,7 @@ func (r *Rotator) ReplaceAll(proxies []*Proxy) {
 		}
 		r.proxies = append(r.proxies, p)
 	}
-	r.poolCache = r.poolCache[:0]
-	r.poolDirty = true
-	r.shuffled = nil
+	r.invalidateLocked()
 	r.seqIndex = 0
 	if r.current != nil && !r.seen[r.current.key()] {
 		r.current = nil

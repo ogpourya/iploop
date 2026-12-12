@@ -172,7 +172,7 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
-	s.addConn(conn)
+	// Serve already registered conn; registration has exactly one owner.
 	defer func() {
 		conn.Close()
 		s.removeConn(conn)
@@ -219,8 +219,12 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 	}
 
 	// Relay (or the reply below) owns targetConn from here on; always close
-	// it, including when writing the success reply fails.
-	s.addConn(targetConn)
+	// it, including when writing the success reply fails. If shutdown has
+	// begun, registration fails and the conn must not enter the relay.
+	if !s.addConn(targetConn) {
+		targetConn.Close()
+		return
+	}
 	defer func() {
 		targetConn.Close()
 		s.removeConn(targetConn)

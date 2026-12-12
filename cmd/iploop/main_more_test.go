@@ -40,15 +40,12 @@ func TestWatchAllDeadSustainedWindowResets(t *testing.T) {
 	}
 }
 
-func TestApplyProxyLinesPlain(t *testing.T) {
+func TestReloaderApplyPlain(t *testing.T) {
 	r := proxy.NewRotator(proxy.RotationSequential, false, 1)
 	var mgr atomic.Pointer[xray.Manager]
-	var fileXray []string
-	var locals []*proxy.Proxy
+	rl := &reloader{rotator: r, mgr: &mgr}
 
-	ok := applyProxyLines(
-		[]string{"socks5://127.0.0.1:1111", "bogus line", "# comment"},
-		r, &mgr, nil, nil, &fileXray, &locals, false)
+	ok := rl.apply([]string{"socks5://127.0.0.1:1111", "bogus line", "# comment"})
 	if !ok {
 		t.Fatal("plain apply returned false")
 	}
@@ -60,7 +57,7 @@ func TestApplyProxyLinesPlain(t *testing.T) {
 		t.Fatalf("rotator has %s, want the applied proxy", got.Address())
 	}
 
-	ok = applyProxyLines([]string{"socks5://127.0.0.1:2222"}, r, &mgr, nil, nil, &fileXray, &locals, false)
+	ok = rl.apply([]string{"socks5://127.0.0.1:2222"})
 	if !ok || r.Count() != 1 {
 		t.Fatalf("replace apply ok=%v count=%d", ok, r.Count())
 	}
@@ -70,7 +67,7 @@ func TestApplyProxyLinesPlain(t *testing.T) {
 	}
 }
 
-func TestApplyProxyLinesXrayChange(t *testing.T) {
+func TestReloaderApplyXrayChange(t *testing.T) {
 	if _, err := exec.LookPath("xray"); err != nil {
 		t.Skip("no local xray binary; skipping xray reload integration")
 	}
@@ -78,12 +75,9 @@ func TestApplyProxyLinesXrayChange(t *testing.T) {
 	var mgr atomic.Pointer[xray.Manager]
 	oldMgr := xray.NewManager()
 	mgr.Store(oldMgr)
-	var fileXray []string
-	var locals []*proxy.Proxy
+	rl := &reloader{rotator: r, mgr: &mgr}
 
-	ok := applyProxyLines(
-		[]string{"trojan://pw@127.0.0.1:443?security=tls#reloaded"},
-		r, &mgr, nil, nil, &fileXray, &locals, false)
+	ok := rl.apply([]string{"trojan://pw@127.0.0.1:443?security=tls#reloaded"})
 	if !ok {
 		t.Fatal("xray apply returned false")
 	}
@@ -98,7 +92,7 @@ func TestApplyProxyLinesXrayChange(t *testing.T) {
 	if r.Count() != 1 {
 		t.Fatalf("rotator count=%d, want 1 local xray proxy", r.Count())
 	}
-	if len(fileXray) != 1 || len(locals) != 1 {
-		t.Fatalf("state after apply: fileXray=%d locals=%d, want 1/1", len(fileXray), len(locals))
+	if len(rl.fileXray) != 1 || len(rl.locals) != 1 {
+		t.Fatalf("state after apply: fileXray=%d locals=%d, want 1/1", len(rl.fileXray), len(rl.locals))
 	}
 }

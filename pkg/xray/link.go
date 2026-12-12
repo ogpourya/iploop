@@ -23,6 +23,13 @@ func hasPrefixFold(s, prefix string) bool {
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
+// subSettings returns stream[key] as a settings map. buildStream creates
+// exactly the keys each network/security combination needs, so the
+// assertion cannot fail for streams built here.
+func subSettings(stream map[string]any, key string) map[string]any {
+	return stream[key].(map[string]any)
+}
+
 func ParseLink(link string) (*XrayOutbound, error) {
 	link = strings.TrimSpace(link)
 	switch {
@@ -64,22 +71,24 @@ func parseVmess(link string) (*XrayOutbound, error) {
 	}
 	stream := buildStream(network, security)
 
+	params := url.Values{}
 	switch network {
 	case "ws":
-		if host, ok := j["host"].(string); ok {
-			setWS(stream, host, getString(j, "path", "/"))
-		}
+		params.Set("host", getString(j, "host", ""))
+		params.Set("path", getString(j, "path", "/"))
 	case "grpc":
-		svc := getString(j, "path", "")
-		if auth, ok := j["authority"].(string); ok && auth != "" {
-			(stream["grpcSettings"].(map[string]any))["authority"] = auth
+		params.Set("serviceName", getString(j, "path", ""))
+		params.Set("authority", getString(j, "authority", ""))
+		if getString(j, "type", "") == "multi" {
+			params.Set("mode", "multi")
 		}
-		(stream["grpcSettings"].(map[string]any))["serviceName"] = svc
-		(stream["grpcSettings"].(map[string]any))["multiMode"] = getString(j, "type", "") == "multi"
 	case "httpupgrade":
-		setHTTPUpgrade(stream, getString(j, "host", ""), getString(j, "path", "/"))
+		params.Set("host", getString(j, "host", ""))
+		params.Set("path", getString(j, "path", "/"))
 	case "xhttp":
-		xh := stream["xhttpSettings"].(map[string]any)
+		// Values are copied raw (numbers stay numbers); applyTransport's
+		// string params would mangle JSON numbers, so xhttp stays manual.
+		xh := subSettings(stream, "xhttpSettings")
 		xh["host"] = getString(j, "host", "")
 		xh["path"] = getString(j, "path", "/")
 		if m := getString(j, "mode", ""); m != "" {
@@ -92,37 +101,36 @@ func parseVmess(link string) (*XrayOutbound, error) {
 		}
 	case "tcp":
 		if getString(j, "type", "") == "http" {
-			stream["tcpSettings"] = map[string]any{
-				"header": map[string]any{
-					"type": "http",
-					"request": map[string]any{
-						"version": "1.1",
-						"method":  "GET",
-						"path":    splitComma(getString(j, "path", "/")),
-						"headers": map[string]any{"Host": splitComma(getString(j, "host", ""))},
-					},
-				},
-			}
+			params.Set("headerType", "http")
+			params.Set("host", getString(j, "host", ""))
+			params.Set("path", getString(j, "path", "/"))
 		}
 	}
-
+	if network != "xhttp" {
+		applyTransport(stream, params)
+	}
 	if security == "tls" {
-		tls := stream["tlsSettings"].(map[string]any)
-		tls["serverName"] = getString(j, "sni", "")
-		tls["fingerprint"] = getString(j, "fp", "")
+		tlsParams := url.Values{}
+		tlsParams.Set("sni", getString(j, "sni", ""))
+		tlsParams.Set("fp", getString(j, "fp", ""))
 		if alpn := getString(j, "alpn", ""); alpn != "" {
-			tls["alpn"] = splitComma(alpn)
+			tlsParams.Set("alpn", alpn)
 		}
 		for _, k := range []string{"insecure", "allowInsecure"} {
 			if v, ok := j[k]; ok {
 				switch x := v.(type) {
 				case bool:
-					tls[k] = x
+					if x {
+						tlsParams.Set(k, "1")
+					} else {
+						tlsParams.Set(k, "0")
+					}
 				case string:
-					tls[k] = x == "1" || x == "true"
+					tlsParams.Set(k, x)
 				}
 			}
 		}
+		applySecurity(stream, tlsParams)
 	}
 
 	port := num(j["port"])
@@ -154,27 +162,36 @@ func parseVmess(link string) (*XrayOutbound, error) {
 	return ob, nil
 }
 
-func parseVless(link string) (*XrayOutbound, error) {
+// parseStreamURL parses a scheme://user@host[:port] share link and returns
+// its parts. The default port is 443 for the URL-style protocols.
+func parseStreamURL(link, scheme string) (*url.URL, string, int, url.Values, error) {
 	u, err := url.Parse(link)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, nil, err
 	}
-	if u.Scheme != "vless" {
-		return nil, fmt.Errorf("not vless")
+	if u.Scheme != scheme {
+		return nil, "", 0, nil, fmt.Errorf("not %s", scheme)
 	}
 	if u.User == nil {
-		return nil, fmt.Errorf("missing user id in vless link")
+		return nil, "", 0, nil, fmt.Errorf("missing credentials in %s link", scheme)
 	}
-	id := u.User.Username()
 	host := u.Hostname()
 	if host == "" {
-		return nil, fmt.Errorf("missing host in vless link")
+		return nil, "", 0, nil, fmt.Errorf("missing host in %s link", scheme)
 	}
 	port, err := urlPort(u.Port(), 443)
 	if err != nil {
+		return nil, "", 0, nil, err
+	}
+	return u, host, port, u.Query(), nil
+}
+
+func parseVless(link string) (*XrayOutbound, error) {
+	u, host, port, params, err := parseStreamURL(link, "vless")
+	if err != nil {
 		return nil, err
 	}
-	params := u.Query()
+	id := u.User.Username()
 	network := params.Get("type")
 	if network == "" {
 		network = "tcp"
@@ -204,26 +221,11 @@ func parseVless(link string) (*XrayOutbound, error) {
 }
 
 func parseTrojan(link string) (*XrayOutbound, error) {
-	u, err := url.Parse(link)
+	u, host, port, params, err := parseStreamURL(link, "trojan")
 	if err != nil {
 		return nil, err
-	}
-	if u.Scheme != "trojan" {
-		return nil, fmt.Errorf("not trojan")
-	}
-	if u.User == nil {
-		return nil, fmt.Errorf("missing password in trojan link")
 	}
 	pw := u.User.Username()
-	host := u.Hostname()
-	if host == "" {
-		return nil, fmt.Errorf("missing host in trojan link")
-	}
-	port, err := urlPort(u.Port(), 443)
-	if err != nil {
-		return nil, err
-	}
-	params := u.Query()
 	network := params.Get("type")
 	if network == "" {
 		network = "tcp"
@@ -472,13 +474,13 @@ func buildStream(network, security string) map[string]any {
 }
 
 func setWS(stream map[string]any, host, path string) {
-	ws := stream["wsSettings"].(map[string]any)
+	ws := subSettings(stream, "wsSettings")
 	ws["host"] = host
 	ws["path"] = path
 }
 
 func setHTTPUpgrade(stream map[string]any, host, path string) {
-	h := stream["httpupgradeSettings"].(map[string]any)
+	h := subSettings(stream, "httpupgradeSettings")
 	h["host"] = host
 	h["path"] = path
 }
@@ -491,14 +493,14 @@ func applyTransport(stream map[string]any, p url.Values) {
 	case "ws":
 		setWS(stream, host, path)
 	case "grpc":
-		gs := stream["grpcSettings"].(map[string]any)
+		gs := subSettings(stream, "grpcSettings")
 		gs["serviceName"] = firstNonEmpty(p.Get("serviceName"), p.Get("path"))
 		gs["authority"] = p.Get("authority")
 		gs["multiMode"] = p.Get("mode") == "multi"
 	case "httpupgrade":
 		setHTTPUpgrade(stream, host, path)
 	case "xhttp":
-		xh := stream["xhttpSettings"].(map[string]any)
+		xh := subSettings(stream, "xhttpSettings")
 		xh["host"] = host
 		xh["path"] = path
 		if m := p.Get("mode"); m != "" {
@@ -530,7 +532,7 @@ func applySecurity(stream map[string]any, p url.Values) {
 	sec := stream["security"].(string)
 	switch sec {
 	case "tls":
-		tls := stream["tlsSettings"].(map[string]any)
+		tls := subSettings(stream, "tlsSettings")
 		tls["serverName"] = p.Get("sni")
 		tls["fingerprint"] = p.Get("fp")
 		if alpn := p.Get("alpn"); alpn != "" {
@@ -544,7 +546,7 @@ func applySecurity(stream map[string]any, p url.Values) {
 			}
 		}
 	case "reality":
-		re := stream["realitySettings"].(map[string]any)
+		re := subSettings(stream, "realitySettings")
 		re["serverName"] = p.Get("sni")
 		re["fingerprint"] = firstNonEmpty(p.Get("fp"), "chrome")
 		re["publicKey"] = p.Get("pbk")

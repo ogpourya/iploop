@@ -47,6 +47,7 @@ type Manager struct {
 	Verbose   bool // ponytail: warnings only with -v; quiet by default
 	entries   []*entry
 	batches   []*runningBatch
+	startWg   sync.WaitGroup // in-flight launches; StopAll waits for them
 	usedPorts map[int]struct{}
 	stopped   atomic.Bool
 	// Restart tuning, set at construction (before any goroutine starts):
@@ -336,16 +337,7 @@ func (m *Manager) Start() error {
 	started := 0
 	for i := 0; i < len(entries); i += batchSize {
 		batch := entries[i:min(i+batchSize, len(entries))]
-		var err error
-		for attempt := 0; attempt < 3; attempt++ {
-			if attempt > 0 {
-				m.reassignPorts(batch)
-			}
-			if err = m.startBatch(bin, batch); err == nil {
-				break
-			}
-		}
-		if err != nil {
+		if err := m.startBatch(bin, batch); err != nil {
 			if m.Verbose {
 				fmt.Fprintf(os.Stderr, "Warning: xray batch %d-%d failed: %v\n", i, i+len(batch), err)
 			}
@@ -367,15 +359,48 @@ func (m *Manager) startBatch(bin string, batch []*entry) error {
 }
 
 func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) error {
+	_, err := m.launchWithRetry(bin, batch, crashes, 0)
+	return err
+}
+
+// launchWithRetry is the single start policy for initial startup
+// (baseDelay 0) and crash restart (baseDelay = restartBackoff): up to 3
+// attempts, ports reassigned between attempts. On success the batch's
+// watcher is running and the caller must not start another.
+func (m *Manager) launchWithRetry(bin string, batch []*entry, crashes int, baseDelay time.Duration) (*runningBatch, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if m.stopped.Load() {
+			return nil, fmt.Errorf("manager stopped")
+		}
+		if baseDelay > 0 {
+			time.Sleep(baseDelay << attempt)
+		}
+		if attempt > 0 {
+			m.reassignPorts(batch)
+		}
+		rb, err := m.launchBatch(bin, batch, crashes)
+		if err == nil {
+			go m.watchBatch(rb)
+			return rb, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*runningBatch, error) {
+	m.startWg.Add(1)
+	defer m.startWg.Done()
 	// One bad link (e.g. fragment mask xray rejects) kills the whole batch
 	// config, so quarantine poisons via `xray -test` before starting.
 	batch = m.quarantine(bin, batch)
 	if len(batch) == 0 {
-		return fmt.Errorf("all outbounds in batch failed validation")
+		return nil, fmt.Errorf("all outbounds in batch failed validation")
 	}
 	tmpDir, err := os.MkdirTemp("", "iploop-xray-*")
 	if err != nil {
-		return fmt.Errorf("create temp dir: %w", err)
+		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
 	configPath := filepath.Join(tmpDir, "config.json")
 
@@ -384,11 +409,11 @@ func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) err
 	configJSON, err := json.Marshal(config)
 	if err != nil {
 		os.RemoveAll(tmpDir)
-		return fmt.Errorf("marshal config: %w", err)
+		return nil, fmt.Errorf("marshal config: %w", err)
 	}
 	if err := os.WriteFile(configPath, configJSON, 0644); err != nil {
 		os.RemoveAll(tmpDir)
-		return fmt.Errorf("write config: %w", err)
+		return nil, fmt.Errorf("write config: %w", err)
 	}
 
 	stderr := &cappedWriter{limit: 4096}
@@ -399,7 +424,7 @@ func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) err
 
 	if err := cmd.Start(); err != nil {
 		os.RemoveAll(tmpDir)
-		return fmt.Errorf("start xray: %w", err)
+		return nil, fmt.Errorf("start xray: %w", err)
 	}
 
 	go func() {
@@ -411,14 +436,14 @@ func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) err
 	for i, e := range batch {
 		ports[i] = e.port
 	}
-	if err := waitForPorts(ports, done, 30*time.Second); err != nil {
+	if err := waitForPorts(ports, done, 30*time.Second, m.stopped.Load); err != nil {
 		cmd.Process.Kill()
 		<-done
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			err = fmt.Errorf("%v\nxray stderr: %s", err, msg)
 		}
 		os.RemoveAll(tmpDir)
-		return err
+		return nil, err
 	}
 
 	rb := &runningBatch{entries: batch, cmd: cmd, done: done, tmpDir: tmpDir, crashes: crashes, startedAt: time.Now()}
@@ -428,13 +453,12 @@ func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) err
 		cmd.Process.Kill()
 		<-done
 		os.RemoveAll(tmpDir)
-		return fmt.Errorf("manager stopped during startup")
+		return nil, fmt.Errorf("manager stopped during startup")
 	}
 	m.batches = append(m.batches, rb)
 	m.mu.Unlock()
 
-	go m.watchBatch(rb)
-	return nil
+	return rb, nil
 }
 
 // watchBatch restarts a batch whose xray process died on its own. StopAll
@@ -461,16 +485,11 @@ func (m *Manager) watchBatch(rb *runningBatch) {
 		fmt.Fprintf(os.Stderr, "xray batch (%d proxies) crashed %d times within %s, giving up\n", len(rb.entries), crashes, m.crashWindow)
 		return
 	}
-	for attempt := 0; attempt < 3; attempt++ {
-		time.Sleep(m.restartBackoff << attempt)
-		if m.stopped.Load() {
-			return
-		}
-		if err := m.startBatchCrashes(m.binPath, rb.entries, crashes); err == nil {
-			return
+	if _, err := m.launchWithRetry(m.binPath, rb.entries, crashes, m.restartBackoff); err != nil {
+		if !m.stopped.Load() {
+			fmt.Fprintf(os.Stderr, "Warning: xray batch (%d proxies) did not restart\n", len(rb.entries))
 		}
 	}
-	fmt.Fprintf(os.Stderr, "Warning: xray batch (%d proxies) did not restart\n", len(rb.entries))
 }
 
 func filterBatches(in []*runningBatch, drop *runningBatch) []*runningBatch {
@@ -512,6 +531,7 @@ func (m *Manager) StopAll() {
 			<-b.done
 		}
 	}
+	m.startWg.Wait()
 	for _, b := range batches {
 		os.RemoveAll(b.tmpDir)
 	}
@@ -685,11 +705,13 @@ func (m *Manager) reassignPorts(batch []*entry) {
 		delete(m.usedPorts, e.port)
 		if p, err := findFreePort(m.usedPorts); err == nil {
 			e.port = p
+		} else {
+			m.usedPorts[e.port] = struct{}{} // keep it reserved; port unchanged
 		}
 	}
 }
 
-func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration) error {
+func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration, aborted func() bool) error {
 	deadline := time.Now().Add(timeout)
 	remaining := make(map[int]struct{})
 	for _, p := range ports {
@@ -702,6 +724,9 @@ func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration) erro
 		case <-done:
 			return fmt.Errorf("xray process exited unexpectedly")
 		default:
+		}
+		if aborted != nil && aborted() {
+			return fmt.Errorf("manager stopped")
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for %d xray ports", len(remaining))
