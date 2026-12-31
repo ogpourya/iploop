@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -93,8 +94,12 @@ func redactProxyForLog(s string) string {
 // startXrayManager fills and starts the given manager (the caller stores it
 // in its atomic pointer BEFORE calling, so the signal handler can always
 // reach it) and returns the local SOCKS5 proxies fronting each instance.
-func startXrayManager(mgr *xray.Manager, links []string, verbose bool) ([]*proxy.Proxy, error) {
+func startXrayManager(ctx context.Context, mgr *xray.Manager, links []string, verbose bool) ([]*proxy.Proxy, error) {
 	for _, link := range links {
+		if err := ctx.Err(); err != nil {
+			mgr.StopAll()
+			return nil, err
+		}
 		ob, err := xray.ParseLink(link)
 		if err != nil {
 			continue
@@ -103,7 +108,7 @@ func startXrayManager(mgr *xray.Manager, links []string, verbose bool) ([]*proxy
 			continue
 		}
 	}
-	if err := mgr.Start(); err != nil {
+	if err := mgr.StartContext(ctx); err != nil {
 		mgr.StopAll()
 		return nil, err
 	}
@@ -175,7 +180,6 @@ func (s *fileStamp) poll(path string, apply func(lines []string) bool) bool {
 		s.logOnce("proxy file: %v (keeping current proxies)", err)
 		return false
 	}
-	s.lastErr = ""
 	if s.set && st.ModTime().Equal(s.mod) && st.Size() == s.size {
 		return false
 	}
@@ -188,6 +192,7 @@ func (s *fileStamp) poll(path string, apply func(lines []string) bool) bool {
 	if !apply(lines) {
 		return false
 	}
+	s.lastErr = ""
 	s.mark(st)
 	return true
 }
@@ -219,9 +224,27 @@ type reloader struct {
 	mgr       *atomic.Pointer[xray.Manager]
 	flagPlain []*proxy.Proxy
 	flagXray  []string
+	filePlain []*proxy.Proxy
 	fileXray  []string
 	locals    []*proxy.Proxy
 	verbose   bool
+	ctx       context.Context
+	mu        sync.Mutex
+	lastErr   string
+	errOut    io.Writer
+}
+
+func (rl *reloader) logOnce(format string, err error) {
+	msg := fmt.Sprintf(format, err)
+	if msg == rl.lastErr {
+		return
+	}
+	rl.lastErr = msg
+	out := rl.errOut
+	if out == nil {
+		out = os.Stderr
+	}
+	fmt.Fprintln(out, msg)
 }
 
 // localsHealthy reports whether every local xray proxy still fronts a
@@ -253,24 +276,46 @@ func (rl *reloader) localsHealthy() bool {
 // xray restart failed, in which case the previous proxy set (and manager
 // pointer) are left untouched; the watcher retries on the next poll.
 func (rl *reloader) apply(lines []string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	ctx := rl.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	newPlain, newXray := splitLines(lines)
 	if xraySetEqual(newXray, rl.fileXray) && rl.localsHealthy() {
+		rl.filePlain = newPlain
 		rl.fileXray = newXray
+		rl.lastErr = ""
 		rl.rotator.ReplaceAll(joinProxies(rl.flagPlain, newPlain, rl.locals))
 		fmt.Fprintf(os.Stderr, "proxy file reloaded: %d proxies\n", rl.rotator.Count())
 		return true
 	}
 	old := rl.mgr.Load()
+	if ctx.Err() != nil {
+		return false
+	}
 	newMgr := xray.NewManager()
 	rl.mgr.Store(newMgr) // reachable by the signal handler even mid-startup
-	newLocals, err := startXrayManager(newMgr, append(append([]string{}, rl.flagXray...), newXray...), rl.verbose)
+	newLocals, err := startXrayManager(ctx, newMgr, append(append([]string{}, rl.flagXray...), newXray...), rl.verbose)
 	if err != nil {
 		rl.mgr.CompareAndSwap(newMgr, old)
 		newMgr.StopAll()
-		fmt.Fprintf(os.Stderr, "proxy file reload: xray restart failed: %v (keeping current proxies)\n", err)
+		if ctx.Err() == nil {
+			rl.logOnce("proxy file reload: xray restart failed: %v (keeping current proxies)", err)
+		}
 		return false
 	}
-	rl.fileXray, rl.locals = newXray, newLocals
+	if ctx.Err() != nil {
+		rl.mgr.CompareAndSwap(newMgr, old)
+		newMgr.StopAll()
+		return false
+	}
+	rl.lastErr = ""
+	rl.filePlain, rl.fileXray, rl.locals = newPlain, newXray, newLocals
 	rl.rotator.ReplaceAll(joinProxies(rl.flagPlain, newPlain, rl.locals))
 	if rl.verbose {
 		for _, inst := range newMgr.Instances() {
@@ -284,19 +329,77 @@ func (rl *reloader) apply(lines []string) bool {
 	return true
 }
 
+func (rl *reloader) dropLocals(m *xray.Manager, ports []int) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if m == nil || rl.mgr.Load() != m || len(ports) == 0 {
+		return
+	}
+	drop := make(map[int]struct{}, len(ports))
+	for _, p := range ports {
+		drop[p] = struct{}{}
+	}
+	kept := rl.locals[:0]
+	removed := false
+	for _, p := range rl.locals {
+		port, err := strconv.Atoi(p.Port)
+		if err == nil {
+			if _, gone := drop[port]; gone {
+				removed = true
+				continue
+			}
+		}
+		kept = append(kept, p)
+	}
+	if !removed {
+		return
+	}
+	rl.locals = kept
+	rl.rotator.ReplaceAll(joinProxies(rl.flagPlain, rl.filePlain, rl.locals))
+}
+
+func watchXrayLost(ctx context.Context, rl *reloader) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m := rl.mgr.Load()
+			if m == nil {
+				continue
+			}
+			if ports := m.TakeLost(); len(ports) > 0 {
+				rl.dropLocals(m, ports)
+			}
+		}
+	}
+}
+
+var watchFileInterval = 2 * time.Second
+
 // watchProxyFile polls path and hot-reloads the proxy set on change.
 // Plain proxies swap in place; xray restarts only when xray links changed.
 // On any failure the current set is kept and the change is retried.
-func watchProxyFile(path string, rl *reloader) {
+func watchProxyFile(ctx context.Context, path string, rl *reloader, initial os.FileInfo) {
 	var stamp fileStamp
-	if st, err := os.Stat(path); err == nil { // #nosec
-		stamp.mark(st)
+	if initial != nil {
+		stamp.mark(initial)
 	}
 
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(watchFileInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		stamp.poll(path, rl.apply)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			stamp.poll(path, rl.apply)
+		}
 	}
 }
 
@@ -313,16 +416,21 @@ func allProxiesDead(r *proxy.Rotator, skipDead bool) bool {
 // alive again, so a brief total outage must not exit the process before
 // that retry ever happens. (Tying this to the display meant -metrics=false
 // silently disabled the exit.)
-func watchAllDead(r *proxy.Rotator, skipDead bool, onDead func()) {
+func watchAllDead(r *proxy.Rotator, skipDead bool, onDead func(), busy ...func() bool) {
 	ticker := time.NewTicker(watchCheckInterval)
 	defer ticker.Stop()
 	var deadSince time.Time
 	for range ticker.C {
 		if allProxiesDead(r, skipDead) {
+			now := time.Now()
 			if deadSince.IsZero() {
-				deadSince = time.Now()
+				deadSince = now
 			}
-			if time.Since(deadSince) >= r.ReviveDelay() {
+			if len(busy) > 0 && busy[0] != nil && busy[0]() {
+				deadSince = now
+				continue
+			}
+			if now.Sub(deadSince) >= r.ReviveDelay() {
 				onDead()
 				return
 			}
@@ -390,7 +498,9 @@ func run() int {
 
 	var filePlain []*proxy.Proxy
 	var fileXray []string
+	var initialFileInfo os.FileInfo
 	if cfg.ProxyFile != "" {
+		initialFileInfo, _ = os.Stat(cfg.ProxyFile) // readLines reports any open error
 		lines, err := readLines(cfg.ProxyFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error opening proxy file: %v\n", err)
@@ -401,7 +511,7 @@ func run() int {
 
 	mgr := xray.NewManager()
 	xrayMgr.Store(mgr) // before Start, so SIGINT during a long startup still stops xray
-	locals, err := startXrayManager(mgr, append(append([]string{}, flagXray...), fileXray...), cfg.Verbose)
+	locals, err := startXrayManager(ctx, mgr, append(append([]string{}, flagXray...), fileXray...), cfg.Verbose)
 	if ctx.Err() != nil {
 		return 130
 	}
@@ -428,9 +538,11 @@ func run() int {
 		mgr:       &xrayMgr,
 		flagPlain: flagPlain,
 		flagXray:  flagXray,
+		filePlain: filePlain,
 		fileXray:  fileXray,
 		locals:    locals,
 		verbose:   cfg.Verbose,
+		ctx:       ctx,
 	}
 
 	srv := server.NewServer(rotator, cfg.TrustProxy, cfg.RetryDelay, cfg.DialTimeout, cfg.Verbose, cfg.NoDNS)
@@ -444,8 +556,18 @@ func run() int {
 	fmt.Printf("iploop listening on %s with %d proxies (%s rotation)\n",
 		srv.Addr(), rotator.Count(), cfg.Strategy)
 
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		watchXrayLost(ctx, rl)
+	}()
 	if cfg.ProxyFile != "" {
-		go watchProxyFile(cfg.ProxyFile, rl)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			watchProxyFile(ctx, cfg.ProxyFile, rl, initialFileInfo)
+		}()
 	}
 
 	// All-dead exit runs whether or not the terminal display is enabled;
@@ -457,7 +579,7 @@ func run() int {
 		}
 		fmt.Fprintf(os.Stderr, "\nAll proxies are dead, exiting\n")
 		close(shutdown)
-	})
+	}, func() bool { return srv.Stats().ActiveConns.Load() > 0 })
 
 	if cfg.MetricsEnabled {
 		display := metrics.NewDisplay(rotator, srv.Stats())
@@ -465,10 +587,14 @@ func run() int {
 		defer fmt.Print("\033[?25h\n")
 	}
 
+	code := 1
 	select {
 	case <-ctx.Done():
-		return 130
+		code = 130
 	case <-shutdown:
-		return 1
+		code = 1
 	}
+	cancel()
+	bgWG.Wait()
+	return code
 }

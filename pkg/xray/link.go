@@ -52,15 +52,12 @@ func ParseLink(link string) (*XrayOutbound, error) {
 
 func parseVmess(link string) (*XrayOutbound, error) {
 	b64 := link[len("vmess://"):]
-	raw, err := base64.StdEncoding.DecodeString(padBase64(b64))
-	if err != nil {
-		raw, err = base64.RawURLEncoding.DecodeString(b64)
-	}
+	raw, err := base64DecodeFlexible(b64)
 	if err != nil {
 		return nil, fmt.Errorf("vmess decode: %w", err)
 	}
 	var j map[string]any
-	if err := json.Unmarshal(raw, &j); err != nil {
+	if err := json.Unmarshal([]byte(raw), &j); err != nil {
 		return nil, fmt.Errorf("vmess json: %w", err)
 	}
 
@@ -130,6 +127,9 @@ func parseVmess(link string) (*XrayOutbound, error) {
 				}
 			}
 		}
+		if err := rejectInsecureTLS(tlsParams); err != nil {
+			return nil, err
+		}
 		applySecurity(stream, tlsParams)
 	}
 
@@ -141,6 +141,10 @@ func parseVmess(link string) (*XrayOutbound, error) {
 	if len(addr) > 253 {
 		return nil, fmt.Errorf("vmess address too long")
 	}
+	id := getString(j, "id", "")
+	if id == "" {
+		return nil, fmt.Errorf("vmess missing id")
+	}
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("vmess invalid port %d", port)
 	}
@@ -150,11 +154,11 @@ func parseVmess(link string) (*XrayOutbound, error) {
 		Settings: map[string]any{
 			"vnext": []any{
 				map[string]any{
-					"address": getString(j, "add", ""),
+					"address": addr,
 					"port":    port,
 					"users": []any{
 						map[string]any{
-							"id":       getString(j, "id", ""),
+							"id":       id,
 							"security": getString(j, "scy", "auto"),
 						},
 					},
@@ -186,7 +190,7 @@ func parseStreamURL(link, scheme string) (*url.URL, string, int, url.Values, err
 	if u.Scheme != scheme {
 		return nil, "", 0, nil, fmt.Errorf("not %s", scheme)
 	}
-	if u.User == nil {
+	if u.User == nil || u.User.Username() == "" {
 		return nil, "", 0, nil, fmt.Errorf("missing credentials in %s link", scheme)
 	}
 	host := u.Hostname()
@@ -216,6 +220,11 @@ func parseVless(link string) (*XrayOutbound, error) {
 	security := params.Get("security")
 	if security == "" {
 		security = "none"
+	}
+	if security == "tls" {
+		if err := rejectInsecureTLS(params, "pcs"); err != nil {
+			return nil, err
+		}
 	}
 	stream := buildStream(network, security)
 	applyTransport(stream, params)
@@ -251,6 +260,11 @@ func parseTrojan(link string) (*XrayOutbound, error) {
 	if security == "" {
 		security = "tls"
 	}
+	if security == "tls" {
+		if err := rejectInsecureTLS(params, "pcs"); err != nil {
+			return nil, err
+		}
+	}
 	stream := buildStream(network, security)
 	applyTransport(stream, params)
 	applySecurity(stream, params)
@@ -272,7 +286,7 @@ func parseTrojan(link string) (*XrayOutbound, error) {
 func parseShadowsocks(link string) (*XrayOutbound, error) {
 	remark := ""
 	if i := strings.Index(link, "#"); i >= 0 {
-		remark, _ = url.QueryUnescape(link[i+1:])
+		remark, _ = url.PathUnescape(link[i+1:])
 		link = link[:i]
 	}
 	core := link[len("ss://"):]
@@ -280,9 +294,13 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 	var userInfo, hp string
 	if at := strings.Index(core, "@"); at >= 0 {
 		// SIP002: userinfo is base64(method:password), or plain method:password.
-		ui, err := base64DecodeFlexible(core[:at])
+		rawUI := core[:at]
+		if dec, err := url.PathUnescape(rawUI); err == nil {
+			rawUI = dec
+		}
+		ui, err := base64DecodeFlexible(rawUI)
 		if err != nil {
-			ui = core[:at]
+			ui = rawUI
 		}
 		userInfo, hp = ui, core[at+1:]
 	} else {
@@ -297,11 +315,25 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 		userInfo, hp = dec[:at], dec[at+1:]
 	}
 
+	if i := strings.IndexAny(hp, "/?"); i >= 0 {
+		rest := hp[i:]
+		hp = hp[:i]
+		if q := strings.IndexByte(rest, '?'); q >= 0 {
+			vals, _ := url.ParseQuery(rest[q+1:])
+			if vals.Get("plugin") != "" {
+				return nil, fmt.Errorf("ss plugin is not supported")
+			}
+		}
+	}
+
 	colon := strings.LastIndex(hp, ":")
 	if colon < 0 {
 		return nil, fmt.Errorf("bad ss host:port")
 	}
 	host := hp[:colon]
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
 	if host == "" {
 		return nil, fmt.Errorf("ss missing host")
 	}
@@ -333,7 +365,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 	if u.Scheme != "hysteria2" && u.Scheme != "hy2" {
 		return nil, fmt.Errorf("not hysteria2")
 	}
-	if u.User == nil {
+	if u.User == nil || u.User.Username() == "" {
 		return nil, fmt.Errorf("missing auth in hysteria2 link")
 	}
 	auth := u.User.Username()
@@ -349,6 +381,9 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 		return nil, err
 	}
 	params := u.Query()
+	if err := rejectInsecureTLS(params, "pinSHA256"); err != nil {
+		return nil, err
+	}
 
 	stream := map[string]any{
 		"network":  "hysteria",
@@ -386,10 +421,10 @@ func parseWireguard(link string) (*XrayOutbound, error) {
 	if u.Scheme != "wireguard" && u.Scheme != "wg" {
 		return nil, fmt.Errorf("not wireguard")
 	}
-	if u.User == nil {
+	if u.User == nil || u.User.Username() == "" {
 		return nil, fmt.Errorf("missing secret key in wireguard link")
 	}
-	secret, _ := url.QueryUnescape(u.User.Username())
+	secret := u.User.Username()
 	params := u.Query()
 	host := u.Hostname()
 	if host == "" {
@@ -571,11 +606,6 @@ func applySecurity(stream map[string]any, p url.Values) {
 		}
 		tls["echConfigList"] = p.Get("ech")
 		tls["pinnedPeerCertSha256"] = p.Get("pcs")
-		for _, k := range []string{"insecure", "allowInsecure"} {
-			if v := p.Get(k); v != "" {
-				tls[k] = v == "1" || v == "true"
-			}
-		}
 	case "reality":
 		re := subSettings(stream, "realitySettings")
 		re["serverName"] = p.Get("sni")
@@ -585,6 +615,27 @@ func applySecurity(stream map[string]any, p url.Values) {
 		re["spiderX"] = p.Get("spx")
 		re["mldsa65Verify"] = p.Get("pqv")
 	}
+}
+
+func rejectInsecureTLS(p url.Values, pinKeys ...string) error {
+	wants := false
+	for _, k := range []string{"insecure", "allowInsecure"} {
+		for _, raw := range p[k] {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "1", "true":
+				wants = true
+			}
+		}
+	}
+	if !wants {
+		return nil
+	}
+	for _, k := range pinKeys {
+		if p.Get(k) != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("insecure TLS is not supported by xray v26; use a certificate pin instead")
 }
 
 func applyFinalMask(stream map[string]any, p url.Values) {
@@ -613,12 +664,6 @@ func firstParam(p url.Values, keys ...string) string {
 }
 
 func decodeHash(h string) string {
-	if h == "" {
-		return ""
-	}
-	if dec, err := url.QueryUnescape(h); err == nil {
-		return dec
-	}
 	return h
 }
 

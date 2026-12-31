@@ -3,6 +3,7 @@ package xray
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -217,6 +218,33 @@ func TestHTTPDownloadAndVerify(t *testing.T) {
 	}
 	if err := httpDownloadFile(srv.URL+"/missing", filepath.Join(dir, "x")); err == nil {
 		t.Fatal("404 download: want error")
+	}
+}
+
+func TestHTTPDownloadFileContextCancel(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	dest := filepath.Join(t.TempDir(), "out")
+	errCh := make(chan error, 1)
+	go func() { errCh <- httpDownloadFileContext(ctx, srv.URL, dest) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download request never started")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("canceled download returned nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled download did not return")
 	}
 }
 

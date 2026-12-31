@@ -38,10 +38,13 @@ jobs:
       - name: Install xray (integration tests need a real binary)
         run: |
           set -euo pipefail
-          # Keep version + checksum in sync with pinnedXraySHA256 in pkg/xray/manager.go.
+          XRAY_VERSION=$(sed -n 's/^const pinnedXrayVersion = "\(.*\)"/\1/p' pkg/xray/manager.go)
+          XRAY_SHA=$(awk -F'"' '/^[[:space:]]*"64":[[:space:]]*"/ {print $4; exit}' pkg/xray/manager.go)
+          test -n "$XRAY_VERSION"
+          test -n "$XRAY_SHA"
           mkdir -p "$HOME/.local/bin" /tmp/xray-bin
-          curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
-          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  /tmp/xray.zip" | sha256sum -c -
+          curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-64.zip"
+          echo "$XRAY_SHA  /tmp/xray.zip" | sha256sum -c -
           python3 -c "import zipfile; zipfile.ZipFile('/tmp/xray.zip').extract('xray', '/tmp/xray-bin')"
           install -m 0755 /tmp/xray-bin/xray "$HOME/.local/bin/xray"
           xray version
@@ -86,8 +89,11 @@ jobs:
           # GitHub occasionally 500s while the tag moves; retry.
           retry() { for i in 1 2 3; do "$@" && return 0; sleep 5; done; return 1; }
           # Move the rolling tag onto HEAD; create it on the first run.
-          gh api -X PATCH "repos/$REPO/git/refs/tags/latest" -f sha="$SHA" -F force=true >/dev/null 2>&1 \
-            || gh api -X POST "repos/$REPO/git/refs" -f ref=refs/tags/latest -f sha="$SHA" >/dev/null
+          if retry gh api "repos/$REPO/git/refs/tags/latest" >/dev/null 2>&1; then
+            retry gh api -X PATCH "repos/$REPO/git/refs/tags/latest" -f sha="$SHA" -F force=true >/dev/null
+          else
+            retry gh api -X POST "repos/$REPO/git/refs" -f ref=refs/tags/latest -f sha="$SHA" >/dev/null
+          fi
           if gh release view latest >/dev/null 2>&1; then
             retry gh release edit latest --title "latest ($SHORT)" --notes "$NOTES"
           else

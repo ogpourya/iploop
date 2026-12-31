@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,6 +142,34 @@ func TestWatchAllDeadFires(t *testing.T) {
 	}
 }
 
+func TestWatchAllDeadWaitsForActiveConn(t *testing.T) {
+	old := watchCheckInterval
+	watchCheckInterval = 5 * time.Millisecond
+	defer func() { watchCheckInterval = old }()
+
+	r := proxy.NewRotator(proxy.RotationSequential, true, 1)
+	r.SetReviveDelay(40 * time.Millisecond)
+	p := mustP(t, "socks5://127.0.0.1:1")
+	r.AddProxy(p)
+	r.MarkDead(p)
+	var busy atomic.Bool
+	busy.Store(true)
+	fired := make(chan struct{}, 1)
+	go watchAllDead(r, true, func() { fired <- struct{}{} }, busy.Load)
+
+	select {
+	case <-fired:
+		t.Fatal("watchAllDead fired while a revival attempt was still active")
+	case <-time.After(150 * time.Millisecond):
+	}
+	busy.Store(false)
+	select {
+	case <-fired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchAllDead did not fire after the connection became idle and all-dead window elapsed")
+	}
+}
+
 func TestReadLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "p.txt")
 	os.WriteFile(path, []byte("a\n\n# c\nb\n"), 0o644)
@@ -152,6 +182,25 @@ func TestReadLines(t *testing.T) {
 	}
 	if _, err := readLines(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("missing file: want error")
+	}
+}
+
+func TestFileStampPollDedupesReadError(t *testing.T) {
+	var buf bytes.Buffer
+	stamp := fileStamp{errOut: &buf}
+	dir := t.TempDir()
+	apply := func([]string) bool {
+		t.Fatal("apply called for unreadable path")
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if stamp.poll(dir, apply) {
+			t.Fatal("poll on directory returned true")
+		}
+	}
+	lines := strings.Count(strings.TrimSpace(buf.String()), "\n") + 1
+	if buf.Len() == 0 || lines != 1 {
+		t.Fatalf("3 identical read errors logged %d lines (%q), want 1", lines, buf.String())
 	}
 }
 

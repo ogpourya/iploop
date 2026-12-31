@@ -340,7 +340,97 @@ func TestServerCloseUnblocksRelay(t *testing.T) {
 	}
 }
 
+// startHalfCloseSocks5 accepts one SOCKS5 session, then reads until the
+// client closes its sending side and keeps its own write side open.
+func startHalfCloseSocks5(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		ln.Close()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				io.CopyN(io.Discard, c, int64(hdr[1]))
+				c.Write([]byte{0x05, 0x00})
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				switch req[3] {
+				case 0x01:
+					io.CopyN(io.Discard, c, 4)
+				case 0x03:
+					l := make([]byte, 1)
+					io.ReadFull(c, l)
+					io.CopyN(io.Discard, c, int64(l[0]))
+				case 0x04:
+					io.CopyN(io.Discard, c, 16)
+				}
+				io.CopyN(io.Discard, c, 2)
+				c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				c.SetDeadline(time.Time{})
+				_, _ = io.Copy(io.Discard, c)
+				<-release
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestRelayReleasesHalfClosedConnection(t *testing.T) {
+	old := relayDrainTimeout
+	relayDrainTimeout = 50 * time.Millisecond
+	defer func() { relayDrainTimeout = old }()
+
+	upstream := startHalfCloseSocks5(t)
+	r, _ := oneProxyRotator(t, "socks5://"+upstream)
+	s, addr := startTestServer(t, r)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socksConnect(t, conn, "example.com", 443)
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	conn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.Stats().ActiveConns.Load() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("server still has %d active conns after client closed (relay leaked)", s.Stats().ActiveConns.Load())
+}
+
 // --- connectToTarget ---
+
+func TestConnectTimeoutUsesConfiguredDialTimeout(t *testing.T) {
+	s := NewServer(proxy.NewRotator(proxy.RotationSequential, false, 1), false, 15000, 20, false, true)
+	want := 3*20*time.Second + 2*15*time.Second
+	if got := s.connectTimeout(); got != want {
+		t.Fatalf("connectTimeout = %v, want %v (configured dial timeout and retry delay)", got, want)
+	}
+}
 
 func TestConnectToTargetRetriesDifferentProxy(t *testing.T) {
 	echo := startEchoSocks5(t)

@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,6 +89,23 @@ func TestAddConnAfterCloseRejected(t *testing.T) {
 	_, srv := tcpPair(t)
 	if s.addConn(srv) {
 		t.Fatal("addConn after Close returned true; late conn would escape the close snapshot")
+	}
+}
+
+func TestSOCKS4TargetErrorsDoNotMarkProxyDead(t *testing.T) {
+	var got []byte
+	var mu sync.Mutex
+	addr := startFakeSocks4(t, 0x5A, &got, &mu)
+	p := mustProxy(t, "socks4://"+addr)
+	r := proxy.NewRotator(proxy.RotationSequential, false, 1)
+	r.AddProxy(p)
+	s := NewServer(r, false, 10, 2, false, true)
+	defer s.Close()
+	if _, _, err := s.connectToTarget("[::1]:443"); err == nil {
+		t.Fatal("SOCKS4 IPv6 target: want error")
+	}
+	if !p.IsAlive() {
+		t.Fatal("SOCKS4 proxy marked dead for a target that SOCKS4 cannot carry")
 	}
 }
 

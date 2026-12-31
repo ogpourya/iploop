@@ -215,17 +215,17 @@ func (d *Dialer) doHTTPConnect(ctx context.Context, conn net.Conn, p *proxy.Prox
 func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, target string) (net.Conn, error) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errTargetFailed, err)
 	}
 	if host == "" || len(host) > 255 {
-		return nil, fmt.Errorf("invalid host")
+		return nil, fmt.Errorf("%w: invalid host", errTargetFailed)
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		return nil, fmt.Errorf("SOCKS4 does not support IPv6")
+		return nil, fmt.Errorf("%w: SOCKS4 does not support IPv6", errTargetFailed)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("invalid port")
+		return nil, fmt.Errorf("%w: invalid port", errTargetFailed)
 	}
 
 	// SOCKS4 needs an IPv4 literal; with noDNS the SOCKS4a form
@@ -235,7 +235,7 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 	if ip := net.ParseIP(host); ip != nil {
 		ip4 := ip.To4()
 		if ip4 == nil {
-			return nil, fmt.Errorf("no IPv4 for %s", host)
+			return nil, fmt.Errorf("%w: no IPv4 for %s", errTargetFailed, host)
 		}
 		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)} // #nosec
 		req = append(req, ip4...)
@@ -248,7 +248,7 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 	} else {
 		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("resolve failed: %s", host)
+			return nil, fmt.Errorf("%w: resolve failed: %s", errTargetFailed, host)
 		}
 		var ip4 net.IP
 		for _, addr := range ips {
@@ -258,7 +258,7 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 			}
 		}
 		if ip4 == nil {
-			return nil, fmt.Errorf("no IPv4 for %s", host)
+			return nil, fmt.Errorf("%w: no IPv4 for %s", errTargetFailed, host)
 		}
 		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)} // #nosec
 		req = append(req, ip4...)

@@ -60,28 +60,15 @@ func TestParseVmess(t *testing.T) {
 
 func TestParseVmessInsecure(t *testing.T) {
 	link := "vmess://eyJhZGQiOiIxOTIuMTY4LjEuMSIsInBvcnQiOiI0NDMiLCJpZCI6IjcyMjFiNWVjLWRjZDYtNDU2NC1hYmEwLTkwZmU2NTdjNjYwOCIsIm5ldCI6IndzIiwidGxzIjoidGxzIiwiaG9zdCI6ImV4YW1wbGUuY29tIiwicGF0aCI6Ii92bWVzcyIsInBzIjoibXktdm1lc3MiLCJpbnNlY3VyZSI6IjEifQ=="
-	ob, err := ParseLink(link)
-	if err != nil {
-		t.Fatalf("ParseLink failed: %v", err)
-	}
-	tls := ob.StreamSettings["tlsSettings"].(map[string]any)
-	if tls["insecure"] != true {
-		t.Fatal("expected insecure=true")
+	if _, err := ParseLink(link); err == nil {
+		t.Fatal("vmess insecure=true: want error (xray v26 removed allowInsecure)")
 	}
 }
 
 func TestParseVlessInsecure(t *testing.T) {
 	link := "vless://uuid@host:443?security=tls&type=tcp&insecure=1&allowInsecure=true#test"
-	ob, err := ParseLink(link)
-	if err != nil {
-		t.Fatalf("ParseLink failed: %v", err)
-	}
-	tls := ob.StreamSettings["tlsSettings"].(map[string]any)
-	if tls["insecure"] != true {
-		t.Fatal("expected insecure=true")
-	}
-	if tls["allowInsecure"] != true {
-		t.Fatal("expected allowInsecure=true")
+	if _, err := ParseLink(link); err == nil {
+		t.Fatal("vless insecure: want error (xray v26 removed allowInsecure)")
 	}
 }
 

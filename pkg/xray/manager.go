@@ -3,6 +3,7 @@ package xray
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -52,6 +53,7 @@ type Manager struct {
 	watchWg   sync.WaitGroup // in-flight watchBatch goroutines; StopAll waits for them
 	usedPorts map[int]struct{}
 	stopped   atomic.Bool
+	lostPorts []int
 	// Restart tuning, set at construction (before any goroutine starts):
 	restartBackoff time.Duration
 	crashLimit     int           // fast crashes tolerated before giving up
@@ -146,11 +148,11 @@ func (m *Manager) lookupXray() (string, bool) {
 	return "", false
 }
 
-func (m *Manager) findXrayBin() (string, error) {
+func (m *Manager) findXrayBin(ctx context.Context) (string, error) {
 	if p, ok := m.lookupXray(); ok {
 		return p, nil
 	}
-	return m.downloadXray()
+	return m.downloadXray(ctx)
 }
 
 // Pinned Xray release and per-arch zip SHA256 (from the release .dgst
@@ -166,7 +168,10 @@ var pinnedXraySHA256 = map[string]string{
 	"arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
 }
 
-func (m *Manager) downloadXray() (string, error) {
+func (m *Manager) downloadXray(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if runtime.GOOS != "linux" {
 		return "", fmt.Errorf("xray auto-download only supports Linux; install xray manually")
 	}
@@ -203,12 +208,18 @@ func (m *Manager) downloadXray() (string, error) {
 	_ = zipFile.Close()
 	defer func() { _ = os.Remove(tmpZip) }()
 
-	if err := httpDownloadFile(url, tmpZip); err != nil {
+	if err := httpDownloadFileContext(ctx, url, tmpZip); err != nil {
 		return "", fmt.Errorf("download xray: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	if err := verifySHA256(tmpZip, expectedSHA256); err != nil {
 		return "", fmt.Errorf("verify xray zip: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	binTmp, err := os.CreateTemp(binDir, ".xray-*")
@@ -221,6 +232,9 @@ func (m *Manager) downloadXray() (string, error) {
 
 	if err := unzipXray(tmpZip, tmpBin); err != nil {
 		return "", fmt.Errorf("extract xray: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	// #nosec
 	if err := os.Chmod(tmpBin, 0755); err != nil {
@@ -254,7 +268,15 @@ func verifySHA256(filePath, expected string) error {
 }
 
 func httpDownloadFile(url, dest string) error {
-	resp, err := httpClient.Get(url)
+	return httpDownloadFileContext(context.Background(), url, dest)
+}
+
+func httpDownloadFileContext(ctx context.Context, url, dest string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -364,8 +386,15 @@ func (m *Manager) AddOutbound(ob *XrayOutbound) (*Instance, error) {
 }
 
 func (m *Manager) Start() error {
+	return m.StartContext(context.Background())
+}
+
+func (m *Manager) StartContext(ctx context.Context) error {
 	if m.stopped.Load() {
 		return fmt.Errorf("manager stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	if len(m.entries) == 0 {
@@ -376,17 +405,21 @@ func (m *Manager) Start() error {
 	copy(entries, m.entries)
 	m.mu.Unlock()
 
-	bin, err := m.findXrayBin()
+	bin, err := m.findXrayBin(ctx)
 	if err != nil {
 		return err
 	}
 
 	const batchSize = 100
+	totalBatches := (len(entries) + batchSize - 1) / batchSize
 	var firstErr error
 	started := 0
 	for i := 0; i < len(entries); i += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		batch := entries[i:min(i+batchSize, len(entries))]
-		if err := m.startBatch(bin, batch); err != nil {
+		if _, err := m.launchWithRetry(bin, batch, 0, 0); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: xray batch %d-%d failed: %v\n", i, i+len(batch), err)
 			if firstErr == nil {
 				firstErr = err
@@ -395,26 +428,20 @@ func (m *Manager) Start() error {
 		}
 		started++
 	}
-	if started == 0 {
+	if started < totalBatches {
 		return firstErr
 	}
 	return nil
 }
 
-func (m *Manager) startBatch(bin string, batch []*entry) error {
-	return m.startBatchCrashes(bin, batch, 0)
-}
-
-func (m *Manager) startBatchCrashes(bin string, batch []*entry, crashes int) error {
-	_, err := m.launchWithRetry(bin, batch, crashes, 0)
-	return err
-}
-
-// launchWithRetry is the single start policy for initial startup
-// (baseDelay 0) and crash restart (baseDelay = restartBackoff): up to 3
-// attempts, ports reassigned between attempts. On success the batch's
-// watcher is running and the caller must not start another.
+// launchWithRetry is the initial-start policy (baseDelay 0, ports may be
+// reassigned between attempts). Crash restarts use launchWithRetryMode with
+// reassign false so local SOCKS proxies keep pointing at the same ports.
 func (m *Manager) launchWithRetry(bin string, batch []*entry, crashes int, baseDelay time.Duration) (*runningBatch, error) {
+	return m.launchWithRetryMode(bin, batch, crashes, baseDelay, true)
+}
+
+func (m *Manager) launchWithRetryMode(bin string, batch []*entry, crashes int, baseDelay time.Duration, reassign bool) (*runningBatch, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if m.stopped.Load() {
@@ -433,12 +460,11 @@ func (m *Manager) launchWithRetry(bin string, batch []*entry, crashes int, baseD
 				return nil, fmt.Errorf("manager stopped")
 			}
 		}
-		if attempt > 0 {
+		if attempt > 0 && reassign {
 			m.reassignPorts(batch)
 		}
 		rb, err := m.launchBatch(bin, batch, crashes)
 		if err == nil {
-			m.watchWg.Add(1)
 			go m.watchBatch(rb)
 			return rb, nil
 		}
@@ -514,6 +540,7 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 		return nil, fmt.Errorf("manager stopped during startup")
 	}
 	m.batches = append(m.batches, rb)
+	m.watchWg.Add(1)
 	m.mu.Unlock()
 
 	return rb, nil
@@ -542,13 +569,34 @@ func (m *Manager) watchBatch(rb *runningBatch) {
 	}
 	if crashes > m.crashLimit {
 		fmt.Fprintf(os.Stderr, "xray batch (%d proxies) crashed %d times within %s, giving up\n", len(rb.entries), crashes, m.crashWindow)
+		m.recordLost(rb.entries)
 		return
 	}
-	if _, err := m.launchWithRetry(m.binPath, rb.entries, crashes, m.restartBackoff); err != nil {
+	if _, err := m.launchWithRetryMode(m.binPath, rb.entries, crashes, m.restartBackoff, false); err != nil {
 		if !m.stopped.Load() {
 			fmt.Fprintf(os.Stderr, "Warning: xray batch (%d proxies) did not restart\n", len(rb.entries))
+			m.recordLost(rb.entries)
 		}
 	}
+}
+
+func (m *Manager) recordLost(entries []*entry) {
+	ports := make([]int, 0, len(entries))
+	for _, e := range entries {
+		ports = append(ports, e.port)
+	}
+	m.mu.Lock()
+	m.lostPorts = append(m.lostPorts, ports...)
+	m.mu.Unlock()
+}
+
+// TakeLost returns and clears local ports whose Xray batch was given up.
+func (m *Manager) TakeLost() []int {
+	m.mu.Lock()
+	ports := m.lostPorts
+	m.lostPorts = nil
+	m.mu.Unlock()
+	return ports
 }
 
 func filterBatches(in []*runningBatch, drop *runningBatch) []*runningBatch {

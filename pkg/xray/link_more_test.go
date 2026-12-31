@@ -44,6 +44,10 @@ func TestParseLinkErrors(t *testing.T) {
 		"vmess://e30=",                                // {} -> no add/port
 		"hysteria2://pw@host:99999#x",                 // port out of range
 		"wireguard://host:51820#x",                    // missing secret key
+		"vless://@host:443?security=none#x",           // empty id
+		"trojan://@host:443#x",                        // empty password
+		"hysteria2://@host:443#x",                     // empty auth
+		"wg://@host:51820?publickey=PUB#x",            // empty secret
 	}
 	for _, link := range bad {
 		if _, err := ParseLink(link); err == nil {
@@ -177,5 +181,81 @@ func TestParseLinkErrorsHideCredentials(t *testing.T) {
 		if strings.Contains(err.Error(), c.secret) {
 			t.Fatalf("%s: error leaks credential: %q", c.link[:12], err)
 		}
+	}
+}
+
+func TestParseVlessInsecureFalseDropsRemovedKeys(t *testing.T) {
+	ob, err := ParseLink("vless://uuid@host:443?security=tls&type=tcp&insecure=0&allowInsecure=false#test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls := ob.StreamSettings["tlsSettings"].(map[string]any)
+	if _, ok := tls["insecure"]; ok {
+		t.Fatal("insecure key must not be emitted")
+	}
+	if _, ok := tls["allowInsecure"]; ok {
+		t.Fatal("allowInsecure key must not be emitted")
+	}
+}
+
+func TestParseHysteria2InsecureRejected(t *testing.T) {
+	if _, err := ParseLink("hysteria2://pw@host:443?insecure=1#x"); err == nil {
+		t.Fatal("hysteria2 insecure=1: want error")
+	}
+}
+
+func TestParseWireguardPreservesPlus(t *testing.T) {
+	ob, err := ParseLink("wg://abc+def@127.0.0.1:51820?publickey=PUB#node+1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ob.Settings["secretKey"] != "abc+def" {
+		t.Fatalf("secretKey = %q, want abc+def", ob.Settings["secretKey"])
+	}
+	if ob.Tag != "node+1" {
+		t.Fatalf("tag = %q, want node+1", ob.Tag)
+	}
+}
+
+func TestParseShadowsocksSIP002Forms(t *testing.T) {
+	ui := base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:pw"))
+	ob, err := ParseLink("ss://" + ui + "@example.com:8388/#x")
+	if err != nil {
+		t.Fatalf("trailing slash: %v", err)
+	}
+	srv := ob.Settings["servers"].([]any)[0].(map[string]any)
+	if srv["address"] != "example.com" || srv["port"] != 8388 {
+		t.Fatalf("servers = %v", srv)
+	}
+	if ob.Tag != "x" {
+		t.Fatalf("tag = %q", ob.Tag)
+	}
+
+	if _, err := ParseLink("ss://" + ui + "@example.com:8388/?plugin=obfs-local#x"); err == nil {
+		t.Fatal("ss plugin: want clear unsupported error")
+	}
+
+	ob, err = ParseLink("ss://" + ui + "@[::1]:8388/?foo=bar#x")
+	if err != nil {
+		t.Fatalf("ipv6: %v", err)
+	}
+	srv = ob.Settings["servers"].([]any)[0].(map[string]any)
+	if srv["address"] != "::1" || srv["port"] != 8388 {
+		t.Fatalf("ipv6 servers = %v", srv)
+	}
+}
+
+func TestParseVmessURLSafePaddedBase64(t *testing.T) {
+	raw := `{"add":"h.example.com","port":443,"id":"uuid","net":"tcp","tls":"tls","ps":"节点>>??"}`
+	enc := base64.URLEncoding.EncodeToString([]byte(raw))
+	if !strings.ContainsAny(enc, "-_") || !strings.HasSuffix(enc, "=") {
+		t.Fatalf("test input is not URL-safe padded base64: %q", enc)
+	}
+	ob, err := ParseLink("vmess://" + enc)
+	if err != nil {
+		t.Fatalf("URL-safe padded vmess: %v", err)
+	}
+	if ob.Protocol != "vmess" {
+		t.Fatalf("protocol = %q", ob.Protocol)
 	}
 }

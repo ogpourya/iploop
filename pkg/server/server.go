@@ -377,11 +377,17 @@ func (s *Server) sendReply(conn net.Conn, reply byte, addr *net.TCPAddr) error {
 	return err
 }
 
+const connectAttempts = 3
+
+func (s *Server) connectTimeout() time.Duration {
+	return time.Duration(connectAttempts)*s.dialer.timeout + time.Duration(connectAttempts-1)*s.retryDelay
+}
+
 func (s *Server) connectToTarget(target string) (net.Conn, *proxy.Proxy, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, s.connectTimeout())
 	defer cancel()
 
-	maxRetries := 3
+	maxRetries := connectAttempts
 	var lastErr error
 	var lastProxy *proxy.Proxy
 
@@ -429,30 +435,35 @@ func (s *Server) connectToTarget(target string) (net.Conn, *proxy.Proxy, error) 
 	return nil, lastProxy, lastErr
 }
 
+// relayDrainTimeout bounds a half-closed connection after one direction ends.
+var relayDrainTimeout = 30 * time.Second
+
 func (s *Server) relay(client, target net.Conn) {
 	buf1 := s.bufPool.Get().(*[]byte)
 	buf2 := s.bufPool.Get().(*[]byte)
 	defer s.bufPool.Put(buf1)
 	defer s.bufPool.Put(buf2)
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		_, _ = io.CopyBuffer(target, client, *buf1)
-		if tc, ok := target.(interface{ CloseWrite() error }); ok {
+	done := make(chan struct{}, 2)
+	copyDir := func(dst, src net.Conn, buf []byte) {
+		_, _ = io.CopyBuffer(dst, src, buf)
+		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
-		wg.Done()
-	}()
+		done <- struct{}{}
+	}
 
-	go func() {
-		_, _ = io.CopyBuffer(client, target, *buf2)
-		if tc, ok := client.(interface{ CloseWrite() error }); ok {
-			_ = tc.CloseWrite()
-		}
-		wg.Done()
-	}()
+	go copyDir(target, client, *buf1)
+	go copyDir(client, target, *buf2)
 
-	wg.Wait()
+	<-done
+	timer := time.NewTimer(relayDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		_ = client.Close()
+		_ = target.Close()
+		<-done
+	}
 }

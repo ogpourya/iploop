@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -113,6 +116,112 @@ func TestFileStampPollLogsErrorOnce(t *testing.T) {
 	lines := strings.Count(strings.TrimSpace(buf.String()), "\n") + 1
 	if buf.Len() == 0 || lines != 1 {
 		t.Fatalf("3 identical poll errors logged %d lines (%q), want 1", lines, buf.String())
+	}
+}
+
+func TestWatchProxyFileSeesChangeAfterStartupStamp(t *testing.T) {
+	old := watchFileInterval
+	watchFileInterval = 10 * time.Millisecond
+	defer func() { watchFileInterval = old }()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proxies.txt")
+	if err := os.WriteFile(path, []byte("socks5://127.0.0.1:1111\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("socks5://127.0.0.1:2222\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := proxy.NewRotator(proxy.RotationSequential, false, 1)
+	var mgr atomic.Pointer[xray.Manager]
+	rl := &reloader{rotator: r, mgr: &mgr, ctx: ctx}
+	done := make(chan struct{})
+	go func() {
+		watchProxyFile(ctx, path, rl, initial)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p, err := r.Next()
+		if err == nil && p.Address() == "127.0.0.1:2222" {
+			cancel()
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Second):
+				t.Fatal("watchProxyFile did not stop after cancel")
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("change made after the startup stamp was never applied")
+}
+
+func TestReloaderApplyRejectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var mgr atomic.Pointer[xray.Manager]
+	r := proxy.NewRotator(proxy.RotationSequential, false, 1)
+	rl := &reloader{rotator: r, mgr: &mgr, ctx: ctx, errOut: &bytes.Buffer{}}
+	if rl.apply([]string{"socks5://127.0.0.1:1111"}) {
+		t.Fatal("apply with canceled context returned true")
+	}
+	if r.Count() != 0 {
+		t.Fatalf("rotator count = %d, want 0", r.Count())
+	}
+}
+
+func TestReloaderDropLocalsRemovesLostBatch(t *testing.T) {
+	m := xray.NewManager()
+	var mgr atomic.Pointer[xray.Manager]
+	mgr.Store(m)
+	plain := mustP(t, "socks5://127.0.0.1:1111")
+	l1 := mustP(t, "socks5://127.0.0.1:2222")
+	l2 := mustP(t, "socks5://127.0.0.1:3333")
+	r := proxy.NewRotator(proxy.RotationSequential, true, 1)
+	r.ReplaceAll([]*proxy.Proxy{plain, l1, l2})
+	rl := &reloader{
+		rotator:   r,
+		mgr:       &mgr,
+		flagPlain: []*proxy.Proxy{plain},
+		locals:    []*proxy.Proxy{l1, l2},
+	}
+	rl.dropLocals(m, []int{2222})
+	if len(rl.locals) != 1 || rl.locals[0].Port != "3333" {
+		t.Fatalf("locals after drop = %v, want only 3333", rl.locals)
+	}
+	if r.Count() != 2 {
+		t.Fatalf("rotator count = %d, want 2", r.Count())
+	}
+	// A stale manager must not change the current reloader state.
+	newM := xray.NewManager()
+	mgr.Store(newM)
+	rl.dropLocals(m, []int{3333})
+	if len(rl.locals) != 1 {
+		t.Fatal("stale manager removed a current local proxy")
+	}
+}
+
+func TestReloaderLogOnceDedupesApplyError(t *testing.T) {
+	var buf bytes.Buffer
+	rl := &reloader{errOut: &buf}
+	rl.logOnce("proxy file reload: xray restart failed: %v (keeping current proxies)", errors.New("boom"))
+	rl.logOnce("proxy file reload: xray restart failed: %v (keeping current proxies)", errors.New("boom"))
+	lines := strings.Count(strings.TrimSpace(buf.String()), "\n") + 1
+	if lines != 1 {
+		t.Fatalf("identical apply errors logged %d lines (%q), want 1", lines, buf.String())
 	}
 }
 
