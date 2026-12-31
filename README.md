@@ -50,7 +50,7 @@ curl --socks5 localhost:33333 https://icanhazip.com
 - **SOCKS5** — `socks5://host:port`
 - **Xray** — `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `hy2://`, `wireguard://`, `wg://`
 
-The Xray binary is auto-downloaded from the official repository on first use if not found in `$PATH` or `~/.local/bin`, with its SHA256 checksum verified. Links are batched (100 per xray process) with a SOCKS5 inbound per link on a random loopback port, no logging, and DNS through the outbound.
+The Xray binary is auto-downloaded on Linux from the official repository on first use if not found in `$PATH` or `~/.local/bin`, with its SHA256 checksum verified. On other systems install `xray` manually. Links are batched (100 per xray process) with a SOCKS5 inbound per link on a random loopback port, no logging, and DNS through the outbound. Xray v26 removed the old `insecure` / `allowInsecure` TLS flags; links that request them are rejected, so use certificate fields such as `pcs` or `vcn`.
 
 ## License
 
