@@ -56,6 +56,7 @@ type Manager struct {
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	lostPorts  []int
+	lost       bool
 	started    []*entry
 	startedSet map[*entry]struct{}
 	// Restart tuning, set at construction (before any goroutine starts):
@@ -470,6 +471,9 @@ func (m *Manager) StartContext(ctx context.Context) (retErr error) {
 	if started < totalBatches {
 		return firstErr
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -652,6 +656,7 @@ func (m *Manager) recordLost(entries []*entry) {
 		ports = append(ports, e.port)
 	}
 	m.mu.Lock()
+	m.lost = true
 	m.lostPorts = append(m.lostPorts, ports...)
 	for _, e := range entries {
 		delete(m.startedSet, e)
@@ -664,6 +669,13 @@ func (m *Manager) recordLost(entries []*entry) {
 	}
 	m.started = kept
 	m.mu.Unlock()
+}
+
+// HasLost reports whether any batch was abandoned on this manager.
+func (m *Manager) HasLost() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lost
 }
 
 // TakeLost returns and clears local ports whose Xray batch was given up.

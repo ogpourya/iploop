@@ -164,6 +164,18 @@ func TestStartContextHonorsCancel(t *testing.T) {
 	m.StopAll()
 }
 
+func TestManagerRecordsLoss(t *testing.T) {
+	m := NewManager()
+	if m.HasLost() {
+		t.Fatal("new manager reported a lost batch")
+	}
+	m.recordLost([]*entry{{port: 23456}})
+	if !m.HasLost() {
+		t.Fatal("manager did not remember a lost batch")
+	}
+	m.StopAll()
+}
+
 func TestStartContextCancelDuringStartupGrace(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "xray")

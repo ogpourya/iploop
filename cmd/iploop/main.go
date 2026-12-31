@@ -269,6 +269,9 @@ func (rl *reloader) localsHealthy() bool {
 	if m == nil {
 		return len(rl.locals) == 0
 	}
+	if m.HasLost() {
+		return false
+	}
 	ports := make(map[int]struct{})
 	for _, inst := range m.Instances() {
 		ports[inst.Port] = struct{}{}

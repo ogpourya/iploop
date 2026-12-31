@@ -191,6 +191,8 @@ func (r *Rotator) Next() (*Proxy, error) {
 		}
 		proxy = r.shuffled[r.shuffleIdx]
 		r.shuffleIdx++
+	default:
+		return nil, fmt.Errorf("unknown rotation strategy %d", r.strategy)
 	}
 
 	r.current = proxy

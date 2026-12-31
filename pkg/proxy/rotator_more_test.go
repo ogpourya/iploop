@@ -178,6 +178,14 @@ func TestAllDeadRepeatedNextErrorsNotPanics(t *testing.T) {
 	}
 }
 
+func TestUnknownStrategyErrors(t *testing.T) {
+	r := NewRotator(RotationStrategy(99), false, 1)
+	r.AddProxy(mustProxy(t, "socks5://1.1.1.1:1080"))
+	if p, err := r.Next(); err == nil || p != nil {
+		t.Fatalf("Next with unknown strategy = %v, %v; want nil, error", p, err)
+	}
+}
+
 func TestDedupWithPipeCredentials(t *testing.T) {
 	r := NewRotator(RotationSequential, false, 1)
 	r.AddProxy(mustProxy(t, "http://a%7Cb:c@127.0.0.1:8080"))
