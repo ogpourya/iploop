@@ -1,3 +1,4 @@
+// Package metrics renders the terminal status display.
 package metrics
 
 import (
@@ -29,7 +30,7 @@ func (d *Display) Start() {
 }
 
 func (d *Display) run() {
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	fmt.Fprint(d.out, "\033[?25l")
@@ -51,5 +52,5 @@ func (d *Display) render() {
 	line := fmt.Sprintf("\r\033[K[iploop] reqs:%d ok:%d fail:%d active:%d proxies:%d/%d",
 		total, success, failed, active, alive, totalProxies)
 
-	io.WriteString(d.out, line)
+	_, _ = io.WriteString(d.out, line)
 }

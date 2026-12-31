@@ -1,3 +1,4 @@
+// Package server implements the SOCKS5 listener.
 package server
 
 import (
@@ -117,15 +118,16 @@ func (s *Server) Serve() error {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if s.stats.ActiveConns.Load() >= int64(s.maxConns) {
-			conn.Close()
+		if s.stats.ActiveConns.Add(1) > int64(s.maxConns) {
+			s.stats.ActiveConns.Add(-1)
+			_ = conn.Close()
 			continue
 		}
 		if !s.addConn(conn) { // shutting down; do not let this conn escape Close
-			conn.Close()
+			s.stats.ActiveConns.Add(-1)
+			_ = conn.Close()
 			continue
 		}
-		s.stats.ActiveConns.Add(1)
 		s.wg.Add(1)
 		go s.handleConnection(conn)
 	}
@@ -153,7 +155,7 @@ func (s *Server) removeConn(c net.Conn) {
 func (s *Server) Close() error {
 	s.cancel()
 	if s.listener != nil {
-		s.listener.Close()
+		_ = s.listener.Close()
 	}
 	// Close live conns so relay goroutines blocked on them can return;
 	// without this wg.Wait hangs on the first long-lived tunnel.
@@ -165,7 +167,7 @@ func (s *Server) Close() error {
 	}
 	s.mu.Unlock()
 	for _, c := range live {
-		c.Close()
+		_ = c.Close()
 	}
 	s.wg.Wait()
 	return nil
@@ -174,13 +176,13 @@ func (s *Server) Close() error {
 func (s *Server) handleConnection(conn net.Conn) {
 	// Serve already registered conn; registration has exactly one owner.
 	defer func() {
-		conn.Close()
+		_ = conn.Close()
 		s.removeConn(conn)
 		s.stats.ActiveConns.Add(-1)
 		s.wg.Done()
 	}()
 
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	if err := s.negotiate(conn); err != nil {
 		return
@@ -189,12 +191,12 @@ func (s *Server) handleConnection(conn net.Conn) {
 	target, replyCode, err := s.readRequest(conn)
 	if err != nil {
 		if replyCode != 0 {
-			s.sendReply(conn, replyCode, nil)
+			_ = s.sendReply(conn, replyCode, nil)
 		}
 		return
 	}
 
-	conn.SetDeadline(time.Time{})
+	_ = conn.SetDeadline(time.Time{})
 	s.stats.TotalRequests.Add(1)
 
 	s.handleNormal(conn, target)
@@ -211,7 +213,7 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 
 	if err != nil {
 		s.stats.FailedRequests.Add(1)
-		s.sendReply(conn, replyHostUnreach, nil)
+		_ = s.sendReply(conn, replyHostUnreach, nil)
 		return
 	}
 
@@ -219,11 +221,11 @@ func (s *Server) handleNormal(conn net.Conn, target string) {
 	// it, including when writing the success reply fails. If shutdown has
 	// begun, registration fails and the conn must not enter the relay.
 	if !s.addConn(targetConn) {
-		targetConn.Close()
+		_ = targetConn.Close()
 		return
 	}
 	defer func() {
-		targetConn.Close()
+		_ = targetConn.Close()
 		s.removeConn(targetConn)
 	}()
 
@@ -270,7 +272,7 @@ func (s *Server) negotiate(conn net.Conn) error {
 			return nil
 		}
 	}
-	conn.Write([]byte{socks5Version, authNoAccept})
+	_, _ = conn.Write([]byte{socks5Version, authNoAccept})
 	return fmt.Errorf("no acceptable auth")
 }
 
@@ -323,6 +325,9 @@ func (s *Server) readRequest(conn net.Conn) (string, byte, error) {
 		return "", 0, err
 	}
 	port := int(buf[0])<<8 | int(buf[1])
+	if port < 1 || port > 65535 {
+		return "", replyAddrNotSupp, fmt.Errorf("invalid port %d", port)
+	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), 0, nil
 }
 
@@ -359,8 +364,8 @@ func (s *Server) sendReply(conn net.Conn, reply byte, addr *net.TCPAddr) error {
 			copy(resp[4:20], ip6)
 			n = 20
 		}
-		resp[n] = byte(addr.Port >> 8)
-		resp[n+1] = byte(addr.Port)
+		resp[n] = byte(addr.Port >> 8) // #nosec
+		resp[n+1] = byte(addr.Port)    // #nosec
 		n += 2
 	} else {
 		resp[3] = addrIPv4
@@ -434,17 +439,17 @@ func (s *Server) relay(client, target net.Conn) {
 	wg.Add(2)
 
 	go func() {
-		io.CopyBuffer(target, client, *buf1)
+		_, _ = io.CopyBuffer(target, client, *buf1)
 		if tc, ok := target.(interface{ CloseWrite() error }); ok {
-			tc.CloseWrite()
+			_ = tc.CloseWrite()
 		}
 		wg.Done()
 	}()
 
 	go func() {
-		io.CopyBuffer(client, target, *buf2)
+		_, _ = io.CopyBuffer(client, target, *buf2)
 		if tc, ok := client.(interface{ CloseWrite() error }); ok {
-			tc.CloseWrite()
+			_ = tc.CloseWrite()
 		}
 		wg.Done()
 	}()

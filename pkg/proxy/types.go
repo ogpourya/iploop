@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -64,6 +65,14 @@ func NewProxy(rawURL string) (*Proxy, error) {
 	if host == "" {
 		return nil, fmt.Errorf("missing hostname")
 	}
+	if len(host) > 253 {
+		return nil, fmt.Errorf("hostname too long")
+	}
+	for _, c := range host {
+		if c < 0x20 || c == 0x7f {
+			return nil, fmt.Errorf("invalid hostname")
+		}
+	}
 
 	p := &Proxy{
 		Host: host,
@@ -102,6 +111,12 @@ func NewProxy(rawURL string) (*Proxy, error) {
 		}
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme: %s", u.Scheme)
+	}
+	if p.Port != "" {
+		pn, err := strconv.Atoi(p.Port)
+		if err != nil || pn < 1 || pn > 65535 {
+			return nil, fmt.Errorf("invalid port")
+		}
 	}
 	p.addr = net.JoinHostPort(host, p.Port)
 

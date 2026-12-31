@@ -134,8 +134,12 @@ func parseVmess(link string) (*XrayOutbound, error) {
 	}
 
 	port := num(j["port"])
-	if getString(j, "add", "") == "" {
+	addr := getString(j, "add", "")
+	if addr == "" {
 		return nil, fmt.Errorf("vmess missing address")
+	}
+	if len(addr) > 253 {
+		return nil, fmt.Errorf("vmess address too long")
 	}
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("vmess invalid port %d", port)
@@ -188,6 +192,9 @@ func parseStreamURL(link, scheme string) (*url.URL, string, int, url.Values, err
 	host := u.Hostname()
 	if host == "" {
 		return nil, "", 0, nil, fmt.Errorf("missing host in %s link", scheme)
+	}
+	if len(host) > 253 {
+		return nil, "", 0, nil, fmt.Errorf("hostname too long")
 	}
 	port, err := urlPort(u.Port(), 443)
 	if err != nil {
@@ -298,6 +305,9 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 	if host == "" {
 		return nil, fmt.Errorf("ss missing host")
 	}
+	if len(host) > 253 {
+		return nil, fmt.Errorf("ss host too long")
+	}
 	port, err := urlPort(hp[colon+1:], 8388)
 	if err != nil {
 		return nil, err
@@ -330,6 +340,9 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 	host := u.Hostname()
 	if host == "" {
 		return nil, fmt.Errorf("missing host in hysteria2 link")
+	}
+	if len(host) > 253 {
+		return nil, fmt.Errorf("hostname too long")
 	}
 	port, err := urlPort(u.Port(), 443)
 	if err != nil {
@@ -382,7 +395,15 @@ func parseWireguard(link string) (*XrayOutbound, error) {
 	if host == "" {
 		return nil, fmt.Errorf("missing host in wireguard link")
 	}
+	if len(host) > 253 {
+		return nil, fmt.Errorf("hostname too long")
+	}
 	portStr := u.Port()
+	if portStr != "" {
+		if _, err := urlPort(portStr, 0); err != nil {
+			return nil, err
+		}
+	}
 	endpoint := host
 	if portStr != "" {
 		endpoint = net.JoinHostPort(host, portStr)

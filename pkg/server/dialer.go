@@ -38,7 +38,7 @@ func NewDialer(trustProxy bool, timeout time.Duration, verbose bool, noDNS bool)
 		noDNS:      noDNS,
 		dialer:     &net.Dialer{Timeout: timeout},
 		tlsBase: &tls.Config{
-			InsecureSkipVerify: trustProxy,
+			InsecureSkipVerify: trustProxy, // #nosec
 			ClientSessionCache: tls.NewLRUClientSessionCache(128),
 		},
 	}
@@ -64,7 +64,7 @@ func (d *Dialer) Dial(ctx context.Context, p *proxy.Proxy, target string) (net.C
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
-	conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(deadline)
 
 	// Dial owns conn until a sub-dialer succeeds: sub-dialers only return
 	// errors, never close conn or clear the deadline themselves.
@@ -82,10 +82,10 @@ func (d *Dialer) Dial(ctx context.Context, p *proxy.Proxy, target string) (net.C
 		err = fmt.Errorf("unsupported proxy type")
 	}
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
-	conn.SetDeadline(time.Time{})
+	_ = conn.SetDeadline(time.Time{})
 	return result, nil
 }
 
@@ -112,7 +112,7 @@ func (d *Dialer) dialHTTPS(ctx context.Context, conn net.Conn, p *proxy.Proxy, t
 	tlsConfig.ServerName = p.Host
 
 	tlsConn := tls.Client(conn, tlsConfig)
-	tlsConn.SetDeadline(deadline)
+	_ = tlsConn.SetDeadline(deadline)
 
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return nil, fmt.Errorf("TLS handshake failed: %w", err)
@@ -171,7 +171,7 @@ func (d *Dialer) doHTTPConnect(ctx context.Context, conn net.Conn, p *proxy.Prox
 	}
 	req += "\r\n"
 
-	conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return nil, err
 	}
@@ -217,6 +217,12 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 	if err != nil {
 		return nil, err
 	}
+	if host == "" || len(host) > 255 {
+		return nil, fmt.Errorf("invalid host")
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		return nil, fmt.Errorf("SOCKS4 does not support IPv6")
+	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid port")
@@ -231,12 +237,12 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 		if ip4 == nil {
 			return nil, fmt.Errorf("no IPv4 for %s", host)
 		}
-		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)}
+		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)} // #nosec
 		req = append(req, ip4...)
 		req = append(req, 0) // NUL-terminated empty userid
 	} else if d.noDNS {
-		req = []byte{0x04, 0x01, byte(port >> 8), byte(port), 0, 0, 0, 1}
-		req = append(req, 0) // NUL-terminated empty userid
+		req = []byte{0x04, 0x01, byte(port >> 8), byte(port), 0, 0, 0, 1} // #nosec
+		req = append(req, 0)                                              // NUL-terminated empty userid
 		req = append(req, host...)
 		req = append(req, 0)
 	} else {
@@ -254,7 +260,7 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 		if ip4 == nil {
 			return nil, fmt.Errorf("no IPv4 for %s", host)
 		}
-		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)}
+		req = []byte{0x04, 0x01, byte(port >> 8), byte(port)} // #nosec
 		req = append(req, ip4...)
 		req = append(req, 0) // NUL-terminated empty userid
 	}
@@ -352,10 +358,10 @@ func (d *Dialer) dialSOCKS5(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 			req = append(req, ip.To16()...)
 		}
 	} else {
-		req = append(req, 0x03, byte(len(host)))
+		req = append(req, 0x03, byte(len(host))) // #nosec
 		req = append(req, host...)
 	}
-	req = append(req, byte(port>>8), byte(port))
+	req = append(req, byte(port>>8), byte(port)) // #nosec
 
 	if _, err := conn.Write(req); err != nil {
 		return nil, err
@@ -411,9 +417,9 @@ func (d *Dialer) socks5Auth(conn net.Conn, user, pass string) error {
 	}
 	req := make([]byte, 3+len(user)+len(pass))
 	req[0] = 0x01
-	req[1] = byte(len(user))
+	req[1] = byte(len(user)) // #nosec
 	copy(req[2:], user)
-	req[2+len(user)] = byte(len(pass))
+	req[2+len(user)] = byte(len(pass)) // #nosec
 	copy(req[3+len(user):], pass)
 
 	if _, err := conn.Write(req); err != nil {

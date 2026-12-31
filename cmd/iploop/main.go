@@ -55,13 +55,14 @@ func classify(raw string) (string, *proxy.Proxy, error) {
 }
 
 func readLines(path string) ([]string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var lines []string
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}
@@ -79,7 +80,14 @@ func redactProxyForLog(s string) string {
 	if scheme == "" {
 		scheme = "?"
 	}
-	return scheme + "://" + u.Host
+	// Drop control characters to prevent log injection.
+	host := u.Host
+	for _, c := range host {
+		if c < 0x20 || c == 0x7f {
+			return "<invalid proxy>"
+		}
+	}
+	return scheme + "://" + host
 }
 
 // startXrayManager fills and starts the given manager (the caller stores it
@@ -162,7 +170,7 @@ func (s *fileStamp) mark(st os.FileInfo) {
 // shortcut: a failed apply retries every poll (2s in the watcher); a hanging
 // xray download/download-timeout spaces real attempts out by its own timeout.
 func (s *fileStamp) poll(path string, apply func(lines []string) bool) bool {
-	st, err := os.Stat(path)
+	st, err := os.Stat(path) // #nosec
 	if err != nil {
 		s.logOnce("proxy file: %v (keeping current proxies)", err)
 		return false
@@ -281,7 +289,7 @@ func (rl *reloader) apply(lines []string) bool {
 // On any failure the current set is kept and the change is retried.
 func watchProxyFile(path string, rl *reloader) {
 	var stamp fileStamp
-	if st, err := os.Stat(path); err == nil {
+	if st, err := os.Stat(path); err == nil { // #nosec
 		stamp.mark(st)
 	}
 
@@ -426,7 +434,7 @@ func run() int {
 	}
 
 	srv := server.NewServer(rotator, cfg.TrustProxy, cfg.RetryDelay, cfg.DialTimeout, cfg.Verbose, cfg.NoDNS)
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	if err := srv.Listen(cfg.ListenAddr); err != nil {
 		fmt.Fprintf(os.Stderr, "Error starting server: %v\n", err)
 		return 1

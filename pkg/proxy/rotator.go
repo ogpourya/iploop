@@ -1,3 +1,4 @@
+// Package proxy implements proxy rotation and types.
 package proxy
 
 import (
@@ -41,6 +42,7 @@ type Rotator struct {
 	poolDirty   bool // set when membership/liveness changes; getPool rebuilds once
 	lastBuild   time.Time
 	reviveDelay atomic.Int64 // nanoseconds; see ReviveDelay
+	aliveCount  int          // cached count of alive proxies, guarded by mu
 }
 
 func NewRotator(strategy RotationStrategy, skipDead bool, requestsPer int) *Rotator {
@@ -78,6 +80,9 @@ func (r *Rotator) AddProxy(p *Proxy) {
 	}
 	r.seen[key] = true
 	r.proxies = append(r.proxies, p)
+	if p.IsAlive() {
+		r.aliveCount++
+	}
 	r.invalidateLocked()
 	r.mu.Unlock()
 }
@@ -100,13 +105,7 @@ func (r *Rotator) Count() int {
 func (r *Rotator) AliveCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	count := 0
-	for _, p := range r.proxies {
-		if p.IsAlive() {
-			count++
-		}
-	}
-	return count
+	return r.aliveCount
 }
 
 func (r *Rotator) getPool() ([]*Proxy, error) {
@@ -200,6 +199,9 @@ func (r *Rotator) MarkDead(p *Proxy) {
 	// Only a real transition changes the derived pool; marking an
 	// already-dead proxy dead again (every failed retry) must not force
 	// an O(n) rebuild on the next request.
+	if wasAlive {
+		r.aliveCount--
+	}
 	if r.skipDead && wasAlive {
 		r.invalidateLocked()
 	}
@@ -212,6 +214,9 @@ func (r *Rotator) MarkAlive(p *Proxy) {
 	p.MarkAlive()
 	// Successful dials call this for every request; only a dead->alive
 	// transition changes pool membership.
+	if wasDead {
+		r.aliveCount++
+	}
 	if r.skipDead && wasDead {
 		r.invalidateLocked()
 	}
@@ -240,6 +245,13 @@ func (r *Rotator) ReplaceAll(proxies []*Proxy) {
 		}
 		r.proxies = append(r.proxies, p)
 	}
+	count := 0
+	for _, p := range r.proxies {
+		if p.IsAlive() {
+			count++
+		}
+	}
+	r.aliveCount = count
 	r.invalidateLocked()
 	r.seqIndex = 0
 	if r.current != nil && !r.seen[r.current.key()] {

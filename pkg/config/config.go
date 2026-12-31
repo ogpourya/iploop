@@ -1,8 +1,10 @@
+// Package config parses iploop command-line flags.
 package config
 
 import (
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -76,6 +78,13 @@ func parse(fs *flag.FlagSet, args []string) (*Config, error) {
 		cfg.RequestsPer = n
 	}
 
+	if cfg.ListenAddr == "" {
+		return nil, fmt.Errorf("invalid -listen %q (want host:port)", cfg.ListenAddr)
+	}
+	if _, _, err := net.SplitHostPort(cfg.ListenAddr); err != nil {
+		// Allow bare host? Require host:port for clarity.
+		return nil, fmt.Errorf("invalid -listen %q (want host:port): %v", cfg.ListenAddr, err)
+	}
 	if cfg.DialTimeout < 1 {
 		return nil, fmt.Errorf("invalid -dial-timeout %d (want >= 1 second)", cfg.DialTimeout)
 	}

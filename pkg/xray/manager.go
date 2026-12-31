@@ -1,13 +1,15 @@
+// Package xray manages xray-core processes.
 package xray
 
 import (
 	"archive/zip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand/v2"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -47,6 +49,7 @@ type Manager struct {
 	entries   []*entry
 	batches   []*runningBatch
 	startWg   sync.WaitGroup // in-flight launches; StopAll waits for them
+	watchWg   sync.WaitGroup // in-flight watchBatch goroutines; StopAll waits for them
 	usedPorts map[int]struct{}
 	stopped   atomic.Bool
 	// Restart tuning, set at construction (before any goroutine starts):
@@ -71,6 +74,10 @@ type cappedWriter struct {
 func (w *cappedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(p) >= w.limit {
+		w.buf = append([]byte(nil), p[len(p)-w.limit:]...)
+		return len(p), nil
+	}
 	w.buf = append(w.buf, p...)
 	if len(w.buf) > w.limit {
 		w.buf = append([]byte(nil), w.buf[len(w.buf)-w.limit:]...)
@@ -109,7 +116,10 @@ func xrayCachePath() (string, bool) {
 
 func executableFile(p string) bool {
 	info, err := os.Stat(p)
-	return err == nil && !info.IsDir() && info.Mode().Perm()&0111 != 0
+	if err != nil {
+		return false
+	}
+	return !info.IsDir() && info.Mode().Perm()&0111 != 0
 }
 
 // lookupXray finds an installed xray without downloading. Only $PATH hits
@@ -165,7 +175,7 @@ func (m *Manager) downloadXray() (string, error) {
 		return "", fmt.Errorf("cannot determine home directory for xray download")
 	}
 	binDir := filepath.Dir(target)
-	if err := os.MkdirAll(binDir, 0755); err != nil {
+	if err := os.MkdirAll(binDir, 0750); err != nil {
 		return "", fmt.Errorf("create %s: %w", binDir, err)
 	}
 
@@ -190,8 +200,8 @@ func (m *Manager) downloadXray() (string, error) {
 		return "", fmt.Errorf("create temp file: %w", err)
 	}
 	tmpZip := zipFile.Name()
-	zipFile.Close()
-	defer os.Remove(tmpZip)
+	_ = zipFile.Close()
+	defer func() { _ = os.Remove(tmpZip) }()
 
 	if err := httpDownloadFile(url, tmpZip); err != nil {
 		return "", fmt.Errorf("download xray: %w", err)
@@ -206,12 +216,13 @@ func (m *Manager) downloadXray() (string, error) {
 		return "", fmt.Errorf("create temp file: %w", err)
 	}
 	tmpBin := binTmp.Name()
-	binTmp.Close()
-	defer os.Remove(tmpBin)
+	_ = binTmp.Close()
+	defer func() { _ = os.Remove(tmpBin) }()
 
 	if err := unzipXray(tmpZip, tmpBin); err != nil {
 		return "", fmt.Errorf("extract xray: %w", err)
 	}
+	// #nosec
 	if err := os.Chmod(tmpBin, 0755); err != nil {
 		return "", fmt.Errorf("chmod xray: %w", err)
 	}
@@ -226,11 +237,11 @@ func (m *Manager) downloadXray() (string, error) {
 
 // verifySHA256 checks a downloaded file against its pinned expected hash.
 func verifySHA256(filePath, expected string) error {
-	f, err := os.Open(filePath)
+	f, err := os.Open(filePath) // #nosec
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return err
@@ -247,17 +258,23 @@ func httpDownloadFile(url, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("http %d", resp.StatusCode)
 	}
-	f, err := os.Create(dest)
+	f, err := os.Create(dest) // #nosec
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	defer func() { _ = f.Close() }()
+	n, err := io.Copy(f, io.LimitReader(resp.Body, 100*1024*1024+1))
+	if err != nil {
+		return err
+	}
+	if n > 100*1024*1024 {
+		return fmt.Errorf("download too large")
+	}
+	return nil
 }
 
 func unzipXray(zipPath, dest string) error {
@@ -265,7 +282,7 @@ func unzipXray(zipPath, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	// Prefer the exact top-level "xray" entry; fall back to any entry whose
 	// base name matches (zip entry order is not guaranteed).
 	var fallback *zip.File
@@ -285,14 +302,24 @@ func unzipXray(zipPath, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
-	out, err := os.Create(dest)
+	defer func() { _ = rc.Close() }()
+	out, err := os.Create(dest) // #nosec
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, rc)
-	out.Close()
-	return err
+	n, err := io.Copy(out, io.LimitReader(rc, 50*1024*1024+1))
+	closeErr := out.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n > 50*1024*1024 {
+		_ = os.Remove(dest)
+		return fmt.Errorf("xray binary too large")
+	}
+	return nil
 }
 
 // archString maps the Go architecture to the suffix used in Xray release
@@ -314,6 +341,9 @@ func archString() (string, error) {
 }
 
 func (m *Manager) AddOutbound(ob *XrayOutbound) (*Instance, error) {
+	if m.stopped.Load() {
+		return nil, fmt.Errorf("manager stopped")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.usedPorts == nil {
@@ -334,6 +364,9 @@ func (m *Manager) AddOutbound(ob *XrayOutbound) (*Instance, error) {
 }
 
 func (m *Manager) Start() error {
+	if m.stopped.Load() {
+		return fmt.Errorf("manager stopped")
+	}
 	m.mu.Lock()
 	if len(m.entries) == 0 {
 		m.mu.Unlock()
@@ -388,13 +421,24 @@ func (m *Manager) launchWithRetry(bin string, batch []*entry, crashes int, baseD
 			return nil, fmt.Errorf("manager stopped")
 		}
 		if baseDelay > 0 {
-			time.Sleep(baseDelay << attempt)
+			// Stay responsive to StopAll instead of blocking in one sleep.
+			deadline := time.Now().Add(baseDelay << attempt)
+			for time.Now().Before(deadline) {
+				if m.stopped.Load() {
+					return nil, fmt.Errorf("manager stopped")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if m.stopped.Load() {
+				return nil, fmt.Errorf("manager stopped")
+			}
 		}
 		if attempt > 0 {
 			m.reassignPorts(batch)
 		}
 		rb, err := m.launchBatch(bin, batch, crashes)
 		if err == nil {
+			m.watchWg.Add(1)
 			go m.watchBatch(rb)
 			return rb, nil
 		}
@@ -422,27 +466,27 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 
 	configJSON, err := json.Marshal(config)
 	if err != nil {
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("marshal config: %w", err)
 	}
-	if err := os.WriteFile(configPath, configJSON, 0644); err != nil {
-		os.RemoveAll(tmpDir)
+	if err := os.WriteFile(configPath, configJSON, 0600); err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("write config: %w", err)
 	}
 
 	stderr := &cappedWriter{limit: 4096}
 	done := make(chan struct{})
-	cmd := exec.Command(bin, "-c", configPath)
-	cmd.Stdout = stderr // ponytail: xray prints fatal errors to stdout, not stderr
+	cmd := exec.Command(bin, "-c", configPath) // #nosec
+	cmd.Stdout = stderr                        // ponytail: xray prints fatal errors to stdout, not stderr
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("start xray: %w", err)
 	}
 
 	go func() {
-		cmd.Wait()
+		_ = cmd.Wait()
 		close(done)
 	}()
 
@@ -451,12 +495,12 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 		ports[i] = e.port
 	}
 	if err := waitForPorts(ports, done, 30*time.Second, m.stopped.Load); err != nil {
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
 		<-done
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			err = fmt.Errorf("%v\nxray stderr: %s", err, msg)
 		}
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 
@@ -464,9 +508,9 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 	m.mu.Lock()
 	if m.stopped.Load() {
 		m.mu.Unlock()
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
 		<-done
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("manager stopped during startup")
 	}
 	m.batches = append(m.batches, rb)
@@ -480,6 +524,7 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 // A process that keeps dying quickly counts toward crashLimit; past it,
 // the batch is abandoned (and logged) instead of looping forever.
 func (m *Manager) watchBatch(rb *runningBatch) {
+	defer m.watchWg.Done()
 	<-rb.done
 	if m.stopped.Load() {
 		return
@@ -487,7 +532,7 @@ func (m *Manager) watchBatch(rb *runningBatch) {
 	m.mu.Lock()
 	m.batches = filterBatches(m.batches, rb)
 	m.mu.Unlock()
-	os.RemoveAll(rb.tmpDir)
+	_ = os.RemoveAll(rb.tmpDir)
 
 	crashes := rb.crashes
 	if time.Since(rb.startedAt) < m.crashWindow {
@@ -537,7 +582,7 @@ func (m *Manager) StopAll() {
 
 	for _, b := range batches {
 		if b.cmd != nil && b.cmd.Process != nil {
-			b.cmd.Process.Kill()
+			_ = b.cmd.Process.Kill()
 		}
 	}
 	for _, b := range batches {
@@ -546,8 +591,9 @@ func (m *Manager) StopAll() {
 		}
 	}
 	m.startWg.Wait()
+	m.watchWg.Wait()
 	for _, b := range batches {
-		os.RemoveAll(b.tmpDir)
+		_ = os.RemoveAll(b.tmpDir)
 	}
 }
 
@@ -626,31 +672,36 @@ func configToRaw(ob *XrayOutbound, tag string) map[string]any {
 // so outbound probe connections can never squat on a future xray listen port (EADDRINUSE -> xray exits)
 func findFreePort(used map[int]struct{}) (int, error) {
 	for i := 0; i < 50; i++ {
-		port := 10000 + rand.N(20000) // 10000-29999
+		n, err := rand.Int(rand.Reader, big.NewInt(20000))
+		if err != nil {
+			return 0, err
+		}
+		port := 10000 + int(n.Int64())
 		if _, ok := used[port]; ok {
 			continue
 		}
 		ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 		if err == nil {
-			ln.Close()
+			_ = ln.Close()
 			used[port] = struct{}{}
 			return port, nil
 		}
 	}
 	// Fallback: ephemeral port, but still marked used so it cannot be
 	// handed out twice before xray binds it.
-	for {
+	for attempts := 0; attempts < 1000; attempts++ {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return 0, err
 		}
 		port := ln.Addr().(*net.TCPAddr).Port
-		ln.Close()
+		_ = ln.Close()
 		if _, taken := used[port]; !taken {
 			used[port] = struct{}{}
 			return port, nil
 		}
 	}
+	return 0, fmt.Errorf("no free port available")
 }
 
 // quarantine drops entries xray refuses to load. The whole batch is tested
@@ -691,16 +742,16 @@ func testConfig(bin string, batch []*entry) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	path := filepath.Join(dir, "config.json")
 	b, err := json.Marshal(buildConfig(batch))
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, b, 0644); err != nil {
+	if err := os.WriteFile(path, b, 0600); err != nil {
 		return err
 	}
-	if out, err := exec.Command(bin, "-test", "-c", path).CombinedOutput(); err != nil {
+	if out, err := exec.Command(bin, "-test", "-c", path).CombinedOutput(); err != nil { // #nosec
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -762,7 +813,7 @@ func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration, abor
 				defer func() { <-sem }()
 				conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 100*time.Millisecond)
 				if err == nil {
-					conn.Close()
+					_ = conn.Close()
 					mu.Lock()
 					delete(remaining, port)
 					mu.Unlock()
