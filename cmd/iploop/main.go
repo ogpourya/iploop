@@ -448,6 +448,9 @@ func watchAllDeadContext(ctx context.Context, r *proxy.Rotator, skipDead bool, o
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			if allProxiesDead(r, skipDead) {
 				now := time.Now()
 				if deadSince.IsZero() {

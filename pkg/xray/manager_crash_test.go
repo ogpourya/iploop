@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -255,6 +256,23 @@ func TestStartFailureWithoutBatchesIsRetryable(t *testing.T) {
 		t.Fatal("failed Start with zero launched batches stopped the manager; cannot retry")
 	}
 	m.StopAll()
+}
+
+func TestLaunchBatchRejectsStoppedManager(t *testing.T) {
+	m := NewManager()
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#stoppedbatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.StopAll()
+	_, err = m.launchBatch("xray", []*entry{{outbound: ob, port: inst.Port, tag: inst.Tag}}, 0)
+	if err == nil || !strings.Contains(err.Error(), "manager stopped") {
+		t.Fatalf("launchBatch on stopped manager err = %v, want manager stopped", err)
+	}
 }
 
 func TestLaunchWithRetryWrapperStopsStoppedManager(t *testing.T) {

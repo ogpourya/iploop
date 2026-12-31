@@ -1,6 +1,9 @@
 package xray
 
-import "testing"
+import (
+	"encoding/base64"
+	"testing"
+)
 
 func TestSampleProtocolConfigsPassXrayTest(t *testing.T) {
 	bin := realXrayBin(t)
@@ -12,7 +15,13 @@ func TestSampleProtocolConfigsPassXrayTest(t *testing.T) {
 		"shadowsocks":   "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@example.com:443#ss",
 		"hysteria2":     "hysteria2://secret@host:8443?sni=cdn.example.com&alpn=h3,h2#hy",
 		"wireguard":     "wg://AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=@[::1]:51820?publickey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=&presharedkey=AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=&mtu=1280&address=10.0.0.2/32#wg",
+		"vless-grpc":    "vless://uuid@host:443?security=tls&type=grpc&serviceName=svc&mode=multi&sni=host#g",
+		"vless-xhttp":   "vless://uuid@host:443?security=tls&type=xhttp&path=/x&host=host&mode=auto&sni=host#x",
 	}
+	vx := base64.StdEncoding.EncodeToString([]byte(`{"add":"h.example.com","port":443,"id":"uuid","net":"xhttp","path":"/xh","host":"xh.example.com","mode":"stream-one","tls":"tls","ps":"x"}`))
+	vg := base64.StdEncoding.EncodeToString([]byte(`{"add":"h.example.com","port":443,"id":"uuid","net":"grpc","path":"mysvc","tls":"tls","sni":"sni.example.com","authority":"auth.example.com","type":"multi","ps":"g"}`))
+	links["vmess-xhttp"] = "vmess://" + vx
+	links["vmess-grpc"] = "vmess://" + vg
 	for name, link := range links {
 		t.Run(name, func(t *testing.T) {
 			ob, err := ParseLink(link)

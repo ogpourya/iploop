@@ -531,7 +531,16 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 }
 
 func (m *Manager) launchBatchContext(ctx context.Context, bin string, batch []*entry, crashes int) (*runningBatch, error) {
+	m.mu.Lock()
+	if m.stopped.Load() || ctx.Err() != nil {
+		m.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("manager stopped")
+	}
 	m.startWg.Add(1)
+	m.mu.Unlock()
 	defer m.startWg.Done()
 	// One bad link (e.g. fragment mask xray rejects) kills the whole batch
 	// config, so quarantine poisons via `xray -test` before starting.
@@ -702,6 +711,9 @@ func filterBatches(in []*runningBatch, drop *runningBatch) []*runningBatch {
 func (m *Manager) Instances() []*Instance {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(m.started) == 0 {
+		return nil
+	}
 	out := make([]*Instance, 0, len(m.started))
 	for _, e := range m.started {
 		out = append(out, &Instance{Port: e.port, Tag: e.tag})
