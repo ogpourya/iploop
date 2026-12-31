@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -223,6 +225,92 @@ func TestReloaderLogOnceDedupesApplyError(t *testing.T) {
 	if lines != 1 {
 		t.Fatalf("identical apply errors logged %d lines (%q), want 1", lines, buf.String())
 	}
+}
+
+func TestWatchXrayLostRemovesAbandonedLocals(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	script := `#!/usr/bin/env python3
+import json, os, socket, sys
+args = sys.argv[1:]
+fail = os.environ["FAIL_FILE"]
+if "-test" in args:
+    sys.exit(0)
+if os.path.exists(fail):
+    sys.exit(1)
+port = json.load(open(args[args.index("-c") + 1]))["inbounds"][0]["port"]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen()
+s.settimeout(0.05)
+while True:
+    try:
+        c, _ = s.accept()
+        c.close()
+    except socket.timeout:
+        pass
+    if os.path.exists(fail):
+        sys.exit(1)
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failFile := filepath.Join(dir, "fail")
+	t.Setenv("FAIL_FILE", failFile)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	m := xray.NewManager()
+	ob, err := xray.ParseLink("trojan://pw@127.0.0.1:443?security=tls#lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopAll()
+
+	var mgr atomic.Pointer[xray.Manager]
+	mgr.Store(m)
+	plain := mustP(t, "socks5://127.0.0.1:1111")
+	local := mustP(t, "socks5://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(inst.Port)))
+	r := proxy.NewRotator(proxy.RotationSequential, true, 1)
+	r.ReplaceAll([]*proxy.Proxy{plain, local})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rl := &reloader{
+		rotator:   r,
+		mgr:       &mgr,
+		flagPlain: []*proxy.Proxy{plain},
+		locals:    []*proxy.Proxy{local},
+		ctx:       ctx,
+	}
+	done := make(chan struct{})
+	go func() {
+		watchXrayLost(ctx, rl)
+		close(done)
+	}()
+	if err := os.WriteFile(failFile, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Count() == 1 {
+			cancel()
+			<-done
+			if len(rl.locals) != 0 {
+				t.Fatalf("locals not cleared after lost batch: %v", rl.locals)
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	t.Fatal("watchXrayLost did not remove the abandoned batch's local proxy")
 }
 
 func TestReloaderRestartsWhenLocalMissing(t *testing.T) {

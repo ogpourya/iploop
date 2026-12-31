@@ -433,6 +433,9 @@ func (m *Manager) StartContext(ctx context.Context) (retErr error) {
 	if m.stopped.Load() {
 		return fmt.Errorf("manager stopped")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

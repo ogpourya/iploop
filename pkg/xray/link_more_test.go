@@ -217,6 +217,14 @@ func TestParseWireguardPreservesPlus(t *testing.T) {
 	}
 }
 
+func TestParseVmessRejectsFractionalPort(t *testing.T) {
+	raw := `{"add":"h.example.com","port":443.9,"id":"uuid","net":"tcp"}`
+	enc := base64.StdEncoding.EncodeToString([]byte(raw))
+	if _, err := ParseLink("vmess://" + enc); err == nil {
+		t.Fatal("vmess fractional port: want error")
+	}
+}
+
 func TestParseVmessNumericInsecureRejected(t *testing.T) {
 	raw := `{"add":"h.example.com","port":443,"id":"uuid","net":"tcp","tls":"tls","insecure":1,"ps":"n"}`
 	enc := base64.StdEncoding.EncodeToString([]byte(raw))

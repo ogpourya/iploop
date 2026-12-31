@@ -257,6 +257,7 @@ while True:
 	}
 	m := NewManager()
 	m.binPath = bin
+	defer m.StopAll()
 	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#gracecancel")
 	if err != nil {
 		t.Fatal(err)
@@ -285,7 +286,6 @@ while True:
 	if err := m.StartContext(ctx); err == nil {
 		t.Fatal("StartContext returned nil after cancellation during startup grace")
 	}
-	m.StopAll()
 	if n := len(m.batchesSnapshot()); n != 0 {
 		t.Fatalf("batches after canceled StartContext = %d, want 0", n)
 	}

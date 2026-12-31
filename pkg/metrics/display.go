@@ -33,6 +33,9 @@ func (d *Display) Start() {
 }
 
 func (d *Display) StartContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	go func() {
 		defer close(d.done)
 		d.run(ctx)
