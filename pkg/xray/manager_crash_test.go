@@ -164,6 +164,87 @@ func TestStartContextHonorsCancel(t *testing.T) {
 	m.StopAll()
 }
 
+func TestStartContextCancelDuringStartupGrace(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	script := `#!/usr/bin/env python3
+import json, socket, sys
+args = sys.argv[1:]
+if "-test" in args:
+    sys.exit(0)
+port = json.load(open(args[args.index("-c") + 1]))["inbounds"][0]["port"]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen()
+while True:
+    c, _ = s.accept()
+    c.close()
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager()
+	m.binPath = bin
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#gracecancel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(inst.Port)), 50*time.Millisecond)
+			if err == nil {
+				c.Close()
+				// waitForPorts polls every 50ms, so 80ms lands inside its 100ms grace.
+				time.Sleep(80 * time.Millisecond)
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
+	if err := m.StartContext(ctx); err == nil {
+		t.Fatal("StartContext returned nil after cancellation during startup grace")
+	}
+	m.StopAll()
+	if n := len(m.batchesSnapshot()); n != 0 {
+		t.Fatalf("batches after canceled StartContext = %d, want 0", n)
+	}
+}
+
+func TestStartFailureWithoutBatchesIsRetryable(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager()
+	m.binPath = bin
+	m.restartBackoff = 0
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AddOutbound(ob); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err == nil {
+		t.Fatal("Start with failing xray binary returned nil")
+	}
+	if m.stopped.Load() {
+		t.Fatal("failed Start with zero launched batches stopped the manager; cannot retry")
+	}
+	m.StopAll()
+}
+
 func TestLaunchWithRetryWrapperStopsStoppedManager(t *testing.T) {
 	m := NewManager()
 	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#stopped")

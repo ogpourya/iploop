@@ -88,6 +88,20 @@ func TestRedactProxyForLog(t *testing.T) {
 	}
 }
 
+func TestRedactProxyForLogHidesXrayPayloads(t *testing.T) {
+	vm := "vmess://eyJhZGQiOiJzZWNyZXQiLCJpZCI6InNlY3JldCJ9"
+	if got := redactProxyForLog(vm); strings.Contains(got, "eyJ") || strings.Contains(got, "secret") {
+		t.Fatalf("vmess payload leaked in log: %q", got)
+	}
+	legacySS := "ss://YWVzLTI1Ni1nY206c2VjcmV0QGV4YW1wbGUuY29tOjQ0Mw=="
+	if got := redactProxyForLog(legacySS); strings.Contains(got, "YWVz") || strings.Contains(got, "c2VjcmV0") {
+		t.Fatalf("legacy ss payload leaked in log: %q", got)
+	}
+	if got := redactProxyForLog("trojan://my-secret-password"); strings.Contains(got, "my-secret-password") {
+		t.Fatalf("misplaced xray credential leaked in log: %q", got)
+	}
+}
+
 func TestAllProxiesDead(t *testing.T) {
 	r := proxy.NewRotator(proxy.RotationSequential, true, 1)
 	if allProxiesDead(r, true) {

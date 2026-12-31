@@ -434,7 +434,7 @@ func parseWireguard(link string) (*XrayOutbound, error) {
 		return nil, fmt.Errorf("missing secret key in wireguard link")
 	}
 	secret := u.User.Username()
-	params := u.Query()
+	params := parseQueryPreservePlus(u.RawQuery)
 	host := u.Hostname()
 	if host == "" {
 		return nil, fmt.Errorf("missing host in wireguard link")
@@ -662,6 +662,27 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// parseQueryPreservePlus keeps literal '+' characters, which are valid in
+// WireGuard base64 keys and are common in share links. Standard query parsing
+// would turn them into spaces.
+func parseQueryPreservePlus(raw string) url.Values {
+	vals := url.Values{}
+	for _, pair := range strings.Split(raw, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, _ := strings.Cut(pair, "=")
+		if dk, err := url.QueryUnescape(k); err == nil {
+			k = dk
+		}
+		if dv, err := url.PathUnescape(v); err == nil {
+			v = dv
+		}
+		vals.Add(k, v)
+	}
+	return vals
 }
 
 func firstParam(p url.Values, keys ...string) string {

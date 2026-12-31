@@ -420,8 +420,9 @@ func (m *Manager) baseContext() context.Context {
 }
 
 func (m *Manager) StartContext(ctx context.Context) (retErr error) {
+	launched := false
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && launched {
 			m.StopAll()
 		}
 	}()
@@ -464,6 +465,7 @@ func (m *Manager) StartContext(ctx context.Context) (retErr error) {
 			continue
 		}
 		started++
+		launched = true
 	}
 	if started < totalBatches {
 		return firstErr
@@ -584,11 +586,14 @@ func (m *Manager) launchBatchContext(ctx context.Context, bin string, batch []*e
 
 	rb := &runningBatch{entries: batch, cmd: cmd, done: done, tmpDir: tmpDir, crashes: crashes, startedAt: time.Now()}
 	m.mu.Lock()
-	if m.stopped.Load() {
+	if m.stopped.Load() || ctx.Err() != nil {
 		m.mu.Unlock()
 		_ = cmd.Process.Kill()
 		<-done
 		_ = os.RemoveAll(tmpDir)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("manager stopped during startup")
 	}
 	m.batches = append(m.batches, rb)
@@ -975,6 +980,9 @@ func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration, abor
 	case <-done:
 		return fmt.Errorf("xray process exited unexpectedly")
 	case <-time.After(xrayStartupGrace):
+	}
+	if aborted != nil && aborted() {
+		return fmt.Errorf("manager stopped")
 	}
 	select {
 	case <-done:

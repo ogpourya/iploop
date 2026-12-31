@@ -81,6 +81,18 @@ func redactProxyForLog(s string) string {
 	if scheme == "" {
 		scheme = "?"
 	}
+	// VMess base64 and legacy SS carry credentials in the URL "host".
+	if scheme == "vmess" || (scheme == "ss" && u.User == nil) {
+		return scheme + "://<redacted>"
+	}
+	// Xray URL schemes require userinfo; without it the host may be a
+	// misplaced credential (for example "trojan://password").
+	switch scheme {
+	case "vless", "trojan", "hysteria2", "hy2", "wireguard", "wg":
+		if u.User == nil {
+			return scheme + "://<redacted>"
+		}
+	}
 	// Drop control characters to prevent log injection.
 	host := u.Host
 	for _, c := range host {
@@ -320,7 +332,7 @@ func (rl *reloader) apply(lines []string) bool {
 	rl.rotator.ReplaceAll(joinProxies(rl.flagPlain, newPlain, rl.locals))
 	if rl.verbose {
 		for _, inst := range newMgr.Instances() {
-			fmt.Fprintf(os.Stderr, "Started xray proxy '%s' on SOCKS5 127.0.0.1:%d\n", inst.Tag, inst.Port)
+			fmt.Fprintf(os.Stderr, "Started xray proxy %q on SOCKS5 127.0.0.1:%d\n", inst.Tag, inst.Port)
 		}
 	}
 	fmt.Fprintf(os.Stderr, "proxy file reloaded: %d proxies\n", rl.rotator.Count())
@@ -522,7 +534,7 @@ func run() int {
 	}
 	if cfg.Verbose {
 		for _, inst := range mgr.Instances() {
-			fmt.Fprintf(os.Stderr, "Started xray proxy '%s' on SOCKS5 127.0.0.1:%d\n", inst.Tag, inst.Port)
+			fmt.Fprintf(os.Stderr, "Started xray proxy %q on SOCKS5 127.0.0.1:%d\n", inst.Tag, inst.Port)
 		}
 	}
 	for _, p := range joinProxies(flagPlain, filePlain, locals) {

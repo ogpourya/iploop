@@ -224,6 +224,20 @@ func TestParseRejectsInvalidFinalMaskJSON(t *testing.T) {
 	}
 }
 
+func TestParseWireguardPreservesPlusInQuery(t *testing.T) {
+	ob, err := ParseLink("wg://SECRET@127.0.0.1:51820?publickey=abc+def&presharedkey=p+q#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := ob.Settings["peers"].([]any)[0].(map[string]any)
+	if peer["publicKey"] != "abc+def" {
+		t.Fatalf("publicKey = %q, want abc+def", peer["publicKey"])
+	}
+	if peer["preSharedKey"] != "p+q" {
+		t.Fatalf("preSharedKey = %q, want p+q", peer["preSharedKey"])
+	}
+}
+
 func TestParseWireguardDefaultsAndRequiredKey(t *testing.T) {
 	ob, err := ParseLink("wg://SECRET@127.0.0.1?publickey=PUB#x")
 	if err != nil {
