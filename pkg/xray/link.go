@@ -229,7 +229,9 @@ func parseVless(link string) (*XrayOutbound, error) {
 	stream := buildStream(network, security)
 	applyTransport(stream, params)
 	applySecurity(stream, params)
-	applyFinalMask(stream, params)
+	if err := applyFinalMask(stream, params); err != nil {
+		return nil, err
+	}
 
 	ob := &XrayOutbound{
 		Protocol: "vless",
@@ -268,7 +270,9 @@ func parseTrojan(link string) (*XrayOutbound, error) {
 	stream := buildStream(network, security)
 	applyTransport(stream, params)
 	applySecurity(stream, params)
-	applyFinalMask(stream, params)
+	if err := applyFinalMask(stream, params); err != nil {
+		return nil, err
+	}
 
 	ob := &XrayOutbound{
 		Protocol: "trojan",
@@ -346,6 +350,9 @@ func parseShadowsocks(link string) (*XrayOutbound, error) {
 	}
 	// Explicit bad ports like ":abc" error above; an empty port gets 8388.
 	method, pass := splitMethodPass(userInfo)
+	if method == "" || pass == "" {
+		return nil, fmt.Errorf("ss missing method or password")
+	}
 	return &XrayOutbound{
 		Protocol: "shadowsocks",
 		Tag:      remark,
@@ -402,7 +409,9 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 			"pinnedPeerCertSha256": params.Get("pinSHA256"),
 		},
 	}
-	applyFinalMask(stream, params)
+	if err := applyFinalMask(stream, params); err != nil {
+		return nil, err
+	}
 
 	ob := &XrayOutbound{
 		Protocol:       "hysteria",
@@ -433,16 +442,11 @@ func parseWireguard(link string) (*XrayOutbound, error) {
 	if len(host) > 253 {
 		return nil, fmt.Errorf("hostname too long")
 	}
-	portStr := u.Port()
-	if portStr != "" {
-		if _, err := urlPort(portStr, 0); err != nil {
-			return nil, err
-		}
+	port, err := urlPort(u.Port(), 51820)
+	if err != nil {
+		return nil, err
 	}
-	endpoint := host
-	if portStr != "" {
-		endpoint = net.JoinHostPort(host, portStr)
-	}
+	endpoint := net.JoinHostPort(host, strconv.Itoa(port))
 
 	addrRaw := firstParam(params, "address", "ip")
 	allowedRaw := firstParam(params, "allowedips", "allowed_ips")
@@ -455,8 +459,12 @@ func parseWireguard(link string) (*XrayOutbound, error) {
 		allowed = []string{"0.0.0.0/0", "::/0"}
 	}
 
+	publicKey := firstParam(params, "publickey", "publicKey", "public_key", "peerPublicKey")
+	if publicKey == "" {
+		return nil, fmt.Errorf("wireguard missing public key")
+	}
 	peer := map[string]any{
-		"publicKey":  firstParam(params, "publickey", "publicKey", "public_key", "peerPublicKey"),
+		"publicKey":  publicKey,
 		"endpoint":   endpoint,
 		"allowedIPs": allowed,
 	}
@@ -638,13 +646,15 @@ func rejectInsecureTLS(p url.Values, pinKeys ...string) error {
 	return fmt.Errorf("insecure TLS is not supported by xray v26; use a certificate pin instead")
 }
 
-func applyFinalMask(stream map[string]any, p url.Values) {
+func applyFinalMask(stream map[string]any, p url.Values) error {
 	if fm := p.Get("fm"); fm != "" {
 		var parsed any
-		if json.Unmarshal([]byte(fm), &parsed) == nil {
-			stream["finalmask"] = parsed
+		if err := json.Unmarshal([]byte(fm), &parsed); err != nil {
+			return fmt.Errorf("invalid finalmask JSON: %v", err)
 		}
+		stream["finalmask"] = parsed
 	}
+	return nil
 }
 
 func firstNonEmpty(a, b string) string {

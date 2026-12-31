@@ -92,6 +92,34 @@ func TestAddConnAfterCloseRejected(t *testing.T) {
 	}
 }
 
+func TestRegisterClientWaitsForHandler(t *testing.T) {
+	s := NewServer(proxy.NewRotator(proxy.RotationSequential, false, 1), false, 10, 2, false, true)
+	_, srv := tcpPair(t)
+	if !s.registerClient(srv) {
+		t.Fatal("registerClient on open server returned false")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		_ = s.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned before the registered handler called Done")
+	case <-time.After(50 * time.Millisecond):
+	}
+	s.wg.Done()
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after handler Done")
+	}
+	_, late := tcpPair(t)
+	if s.registerClient(late) {
+		t.Fatal("registerClient after Close returned true")
+	}
+}
+
 func TestSOCKS4TargetErrorsDoNotMarkProxyDead(t *testing.T) {
 	var got []byte
 	var mu sync.Mutex

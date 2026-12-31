@@ -332,6 +332,127 @@ func TestBufferedConnCloseWrite(t *testing.T) {
 	}
 }
 
+func TestDialSOCKS5AuthRejectsBadVersion(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		hdr := make([]byte, 2)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		io.CopyN(io.Discard, c, int64(hdr[1]))
+		c.Write([]byte{0x05, 0x02})
+		av := make([]byte, 2)
+		if _, err := io.ReadFull(c, av); err != nil {
+			return
+		}
+		io.CopyN(io.Discard, c, int64(av[1]))
+		pl := make([]byte, 1)
+		if _, err := io.ReadFull(c, pl); err != nil {
+			return
+		}
+		io.CopyN(io.Discard, c, int64(pl[0]))
+		c.Write([]byte{0x05, 0x00}) // bad version: must be 0x01
+		req := make([]byte, 4)
+		if _, err := io.ReadFull(c, req); err != nil {
+			return
+		}
+		switch req[3] {
+		case 0x01:
+			io.CopyN(io.Discard, c, 4)
+		case 0x03:
+			l := make([]byte, 1)
+			io.ReadFull(c, l)
+			io.CopyN(io.Discard, c, int64(l[0]))
+		case 0x04:
+			io.CopyN(io.Discard, c, 16)
+		}
+		io.CopyN(io.Discard, c, 2)
+		c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		io.Copy(io.Discard, c)
+	}()
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "socks5://u:p@"+ln.Addr().String())
+	if _, err := d.Dial(context.Background(), p, "example.com:443"); err == nil {
+		t.Fatal("SOCKS5 auth reply with version 0x05: want error")
+	}
+}
+
+func TestDialSOCKS4RejectsBadVersion(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, err := io.ReadFull(c, make([]byte, 9)); err != nil {
+			return
+		}
+		c.Write([]byte{0x01, 0x5A, 0, 0, 0, 0, 0, 0}) // bad version: must be 0x00
+		io.Copy(io.Discard, c)
+	}()
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "socks4://"+ln.Addr().String())
+	if _, err := d.Dial(context.Background(), p, "127.0.0.1:443"); err == nil {
+		t.Fatal("SOCKS4 reply with version 0x01: want error")
+	}
+}
+
+func TestDialStageTimeoutBoundsDNS(t *testing.T) {
+	oldResolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	defer func() { net.DefaultResolver = oldResolver }()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+
+	p := mustProxy(t, "http://"+ln.Addr().String())
+	d := NewDialer(false, 100*time.Millisecond, false, false)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := d.Dial(ctx, p, "example.com:443"); err == nil {
+		t.Fatal("Dial with blocked DNS returned nil")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("DNS lookup used overall context (%v), want the 100ms dial stage timeout", elapsed)
+	}
+}
+
 func TestResolveHost(t *testing.T) {
 	d := NewDialer(false, time.Second, false, false)
 	ip, err := d.resolveHost(context.Background(), "127.0.0.1")

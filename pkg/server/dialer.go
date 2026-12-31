@@ -65,19 +65,21 @@ func (d *Dialer) Dial(ctx context.Context, p *proxy.Proxy, target string) (net.C
 		deadline = ctxDeadline
 	}
 	_ = conn.SetDeadline(deadline)
+	stageCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
 	// Dial owns conn until a sub-dialer succeeds: sub-dialers only return
 	// errors, never close conn or clear the deadline themselves.
 	var result net.Conn
 	switch p.Type {
 	case proxy.ProxyTypeHTTP:
-		result, err = d.doHTTPConnect(ctx, conn, p, target, deadline)
+		result, err = d.doHTTPConnect(stageCtx, conn, p, target, deadline)
 	case proxy.ProxyTypeHTTPS:
-		result, err = d.dialHTTPS(ctx, conn, p, target, deadline)
+		result, err = d.dialHTTPS(stageCtx, conn, p, target, deadline)
 	case proxy.ProxyTypeSOCKS4:
-		result, err = d.dialSOCKS4(ctx, conn, p, target)
+		result, err = d.dialSOCKS4(stageCtx, conn, p, target)
 	case proxy.ProxyTypeSOCKS5:
-		result, err = d.dialSOCKS5(ctx, conn, p, target)
+		result, err = d.dialSOCKS5(stageCtx, conn, p, target)
 	default:
 		err = fmt.Errorf("unsupported proxy type")
 	}
@@ -274,6 +276,9 @@ func (d *Dialer) dialSOCKS4(ctx context.Context, conn net.Conn, p *proxy.Proxy, 
 		return nil, err
 	}
 
+	if resp[0] != 0x00 {
+		return nil, fmt.Errorf("bad SOCKS4 response version: %d", resp[0])
+	}
 	if resp[1] != 0x5A {
 		return nil, fmt.Errorf("%w: SOCKS4 rejected: %d", errTargetFailed, resp[1])
 	}
@@ -431,7 +436,7 @@ func (d *Dialer) socks5Auth(conn net.Conn, user, pass string) error {
 		return err
 	}
 
-	if resp[1] != 0x00 {
+	if resp[0] != 0x01 || resp[1] != 0x00 {
 		return fmt.Errorf("auth failed")
 	}
 	return nil

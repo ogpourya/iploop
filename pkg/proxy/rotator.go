@@ -29,6 +29,7 @@ func (s RotationStrategy) String() string {
 type Rotator struct {
 	proxies     []*Proxy
 	seen        map[string]bool
+	active      map[*Proxy]struct{}
 	strategy    RotationStrategy
 	skipDead    bool
 	mu          sync.Mutex
@@ -49,6 +50,7 @@ func NewRotator(strategy RotationStrategy, skipDead bool, requestsPer int) *Rota
 	r := &Rotator{
 		proxies:     make([]*Proxy, 0, 64),
 		seen:        make(map[string]bool),
+		active:      make(map[*Proxy]struct{}),
 		strategy:    strategy,
 		skipDead:    skipDead,
 		requestsPer: requestsPer,
@@ -79,6 +81,10 @@ func (r *Rotator) AddProxy(p *Proxy) {
 		return
 	}
 	r.seen[key] = true
+	if r.active == nil {
+		r.active = make(map[*Proxy]struct{})
+	}
+	r.active[p] = struct{}{}
 	r.proxies = append(r.proxies, p)
 	if p.IsAlive() {
 		r.aliveCount++
@@ -194,6 +200,10 @@ func (r *Rotator) Next() (*Proxy, error) {
 
 func (r *Rotator) MarkDead(p *Proxy) {
 	r.mu.Lock()
+	if _, ok := r.active[p]; !ok {
+		r.mu.Unlock()
+		return
+	}
 	wasAlive := p.IsAlive()
 	p.MarkDead()
 	// Only a real transition changes the derived pool; marking an
@@ -210,6 +220,10 @@ func (r *Rotator) MarkDead(p *Proxy) {
 
 func (r *Rotator) MarkAlive(p *Proxy) {
 	r.mu.Lock()
+	if _, ok := r.active[p]; !ok {
+		r.mu.Unlock()
+		return
+	}
 	wasDead := !p.IsAlive()
 	p.MarkAlive()
 	// Successful dials call this for every request; only a dead->alive
@@ -245,12 +259,15 @@ func (r *Rotator) ReplaceAll(proxies []*Proxy) {
 		}
 		r.proxies = append(r.proxies, p)
 	}
+	active := make(map[*Proxy]struct{}, len(r.proxies))
 	count := 0
 	for _, p := range r.proxies {
+		active[p] = struct{}{}
 		if p.IsAlive() {
 			count++
 		}
 	}
+	r.active = active
 	r.aliveCount = count
 	r.invalidateLocked()
 	r.seqIndex = 0

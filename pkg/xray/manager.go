@@ -45,15 +45,19 @@ type runningBatch struct {
 }
 
 type Manager struct {
-	mu        sync.Mutex
-	binPath   string
-	entries   []*entry
-	batches   []*runningBatch
-	startWg   sync.WaitGroup // in-flight launches; StopAll waits for them
-	watchWg   sync.WaitGroup // in-flight watchBatch goroutines; StopAll waits for them
-	usedPorts map[int]struct{}
-	stopped   atomic.Bool
-	lostPorts []int
+	mu         sync.Mutex
+	binPath    string
+	entries    []*entry
+	batches    []*runningBatch
+	startWg    sync.WaitGroup // in-flight launches; StopAll waits for them
+	watchWg    sync.WaitGroup // in-flight watchBatch goroutines; StopAll waits for them
+	usedPorts  map[int]struct{}
+	stopped    atomic.Bool
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	lostPorts  []int
+	started    []*entry
+	startedSet map[*entry]struct{}
 	// Restart tuning, set at construction (before any goroutine starts):
 	restartBackoff time.Duration
 	crashLimit     int           // fast crashes tolerated before giving up
@@ -96,8 +100,12 @@ func (w *cappedWriter) String() string {
 // ponytail: fixed 100 inbounds per xray process; raise if xray handles bigger single configs reliably
 
 func NewManager() *Manager {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &Manager{
 		usedPorts:      make(map[int]struct{}),
+		startedSet:     make(map[*entry]struct{}),
+		stopCtx:        stopCtx,
+		stopCancel:     stopCancel,
 		restartBackoff: 300 * time.Millisecond,
 		crashLimit:     5,
 		crashWindow:    10 * time.Minute,
@@ -389,13 +397,42 @@ func (m *Manager) Start() error {
 	return m.StartContext(context.Background())
 }
 
-func (m *Manager) StartContext(ctx context.Context) error {
+func (m *Manager) operationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if m.stopCtx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(m.stopCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (m *Manager) baseContext() context.Context {
+	if m.stopCtx != nil {
+		return m.stopCtx
+	}
+	return context.Background()
+}
+
+func (m *Manager) StartContext(ctx context.Context) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			m.StopAll()
+		}
+	}()
 	if m.stopped.Load() {
 		return fmt.Errorf("manager stopped")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx, cancel := m.operationContext(ctx)
+	defer cancel()
 	m.mu.Lock()
 	if len(m.entries) == 0 {
 		m.mu.Unlock()
@@ -419,7 +456,7 @@ func (m *Manager) StartContext(ctx context.Context) error {
 			return err
 		}
 		batch := entries[i:min(i+batchSize, len(entries))]
-		if _, err := m.launchWithRetry(bin, batch, 0, 0); err != nil {
+		if _, err := m.launchWithRetryMode(ctx, bin, batch, 0, 0, true); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: xray batch %d-%d failed: %v\n", i, i+len(batch), err)
 			if firstErr == nil {
 				firstErr = err
@@ -438,14 +475,19 @@ func (m *Manager) StartContext(ctx context.Context) error {
 // reassigned between attempts). Crash restarts use launchWithRetryMode with
 // reassign false so local SOCKS proxies keep pointing at the same ports.
 func (m *Manager) launchWithRetry(bin string, batch []*entry, crashes int, baseDelay time.Duration) (*runningBatch, error) {
-	return m.launchWithRetryMode(bin, batch, crashes, baseDelay, true)
+	ctx, cancel := m.operationContext(context.Background())
+	defer cancel()
+	return m.launchWithRetryMode(ctx, bin, batch, crashes, baseDelay, true)
 }
 
-func (m *Manager) launchWithRetryMode(bin string, batch []*entry, crashes int, baseDelay time.Duration, reassign bool) (*runningBatch, error) {
+func (m *Manager) launchWithRetryMode(ctx context.Context, bin string, batch []*entry, crashes int, baseDelay time.Duration, reassign bool) (*runningBatch, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if m.stopped.Load() {
 			return nil, fmt.Errorf("manager stopped")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if baseDelay > 0 {
 			// Stay responsive to StopAll instead of blocking in one sleep.
@@ -453,6 +495,9 @@ func (m *Manager) launchWithRetryMode(bin string, batch []*entry, crashes int, b
 			for time.Now().Before(deadline) {
 				if m.stopped.Load() {
 					return nil, fmt.Errorf("manager stopped")
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -463,7 +508,7 @@ func (m *Manager) launchWithRetryMode(bin string, batch []*entry, crashes int, b
 		if attempt > 0 && reassign {
 			m.reassignPorts(batch)
 		}
-		rb, err := m.launchBatch(bin, batch, crashes)
+		rb, err := m.launchBatchContext(ctx, bin, batch, crashes)
 		if err == nil {
 			go m.watchBatch(rb)
 			return rb, nil
@@ -474,11 +519,17 @@ func (m *Manager) launchWithRetryMode(bin string, batch []*entry, crashes int, b
 }
 
 func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*runningBatch, error) {
+	ctx, cancel := m.operationContext(context.Background())
+	defer cancel()
+	return m.launchBatchContext(ctx, bin, batch, crashes)
+}
+
+func (m *Manager) launchBatchContext(ctx context.Context, bin string, batch []*entry, crashes int) (*runningBatch, error) {
 	m.startWg.Add(1)
 	defer m.startWg.Done()
 	// One bad link (e.g. fragment mask xray rejects) kills the whole batch
 	// config, so quarantine poisons via `xray -test` before starting.
-	batch = m.quarantine(bin, batch)
+	batch = m.quarantineContext(ctx, bin, batch)
 	if len(batch) == 0 {
 		return nil, fmt.Errorf("all outbounds in batch failed validation")
 	}
@@ -520,7 +571,8 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 	for i, e := range batch {
 		ports[i] = e.port
 	}
-	if err := waitForPorts(ports, done, 30*time.Second, m.stopped.Load); err != nil {
+	aborted := func() bool { return m.stopped.Load() || ctx.Err() != nil }
+	if err := waitForPorts(ports, done, 30*time.Second, aborted); err != nil {
 		_ = cmd.Process.Kill()
 		<-done
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
@@ -541,6 +593,15 @@ func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*running
 	}
 	m.batches = append(m.batches, rb)
 	m.watchWg.Add(1)
+	if m.startedSet == nil {
+		m.startedSet = make(map[*entry]struct{})
+	}
+	for _, e := range batch {
+		if _, ok := m.startedSet[e]; !ok {
+			m.startedSet[e] = struct{}{}
+			m.started = append(m.started, e)
+		}
+	}
 	m.mu.Unlock()
 
 	return rb, nil
@@ -572,7 +633,7 @@ func (m *Manager) watchBatch(rb *runningBatch) {
 		m.recordLost(rb.entries)
 		return
 	}
-	if _, err := m.launchWithRetryMode(m.binPath, rb.entries, crashes, m.restartBackoff, false); err != nil {
+	if _, err := m.launchWithRetryMode(m.baseContext(), m.binPath, rb.entries, crashes, m.restartBackoff, false); err != nil {
 		if !m.stopped.Load() {
 			fmt.Fprintf(os.Stderr, "Warning: xray batch (%d proxies) did not restart\n", len(rb.entries))
 			m.recordLost(rb.entries)
@@ -587,6 +648,16 @@ func (m *Manager) recordLost(entries []*entry) {
 	}
 	m.mu.Lock()
 	m.lostPorts = append(m.lostPorts, ports...)
+	for _, e := range entries {
+		delete(m.startedSet, e)
+	}
+	kept := m.started[:0]
+	for _, e := range m.started {
+		if _, ok := m.startedSet[e]; ok {
+			kept = append(kept, e)
+		}
+	}
+	m.started = kept
 	m.mu.Unlock()
 }
 
@@ -609,23 +680,28 @@ func filterBatches(in []*runningBatch, drop *runningBatch) []*runningBatch {
 	return out
 }
 
+// Instances returns every started instance, including batches currently in
+// their restart window, but excluding batches that were abandoned.
 func (m *Manager) Instances() []*Instance {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []*Instance
-	for _, b := range m.batches {
-		for _, e := range b.entries {
-			out = append(out, &Instance{Port: e.port, Tag: e.tag})
-		}
+	out := make([]*Instance, 0, len(m.started))
+	for _, e := range m.started {
+		out = append(out, &Instance{Port: e.port, Tag: e.tag})
 	}
 	return out
 }
 
 func (m *Manager) StopAll() {
 	m.stopped.Store(true)
+	if m.stopCancel != nil {
+		m.stopCancel()
+	}
 	m.mu.Lock()
 	batches := m.batches
 	m.batches = nil
+	m.started = nil
+	m.startedSet = nil
 	m.mu.Unlock()
 
 	for _, b := range batches {
@@ -756,7 +832,13 @@ func findFreePort(used map[int]struct{}) (int, error) {
 // first; only if it fails is each entry tested alone (bounded parallelism,
 // worst case n small tests instead of a bisection tree of 100-node configs).
 func (m *Manager) quarantine(bin string, batch []*entry) []*entry {
-	if err := testConfig(bin, batch); err == nil {
+	ctx, cancel := m.operationContext(context.Background())
+	defer cancel()
+	return m.quarantineContext(ctx, bin, batch)
+}
+
+func (m *Manager) quarantineContext(ctx context.Context, bin string, batch []*entry) []*entry {
+	if err := testConfigContext(ctx, bin, batch); err == nil {
 		return batch
 	}
 	ok := make([]bool, len(batch))
@@ -766,9 +848,13 @@ func (m *Manager) quarantine(bin string, batch []*entry) []*entry {
 		wg.Add(1)
 		go func(i int, e *entry) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
-			if err := testConfig(bin, []*entry{e}); err == nil {
+			if err := testConfigContext(ctx, bin, []*entry{e}); err == nil {
 				ok[i] = true
 			} else {
 				fmt.Fprintf(os.Stderr, "Warning: dropping invalid xray config (tag %q)\n", e.tag)
@@ -785,7 +871,11 @@ func (m *Manager) quarantine(bin string, batch []*entry) []*entry {
 	return out
 }
 
-func testConfig(bin string, batch []*entry) error {
+var xrayTestTimeout = 10 * time.Second
+
+func testConfigContext(ctx context.Context, bin string, batch []*entry) error {
+	ctx, cancel := context.WithTimeout(ctx, xrayTestTimeout)
+	defer cancel()
 	dir, err := os.MkdirTemp("", "iploop-xray-test-*")
 	if err != nil {
 		return err
@@ -799,7 +889,7 @@ func testConfig(bin string, batch []*entry) error {
 	if err := os.WriteFile(path, b, 0600); err != nil {
 		return err
 	}
-	if out, err := exec.Command(bin, "-test", "-c", path).CombinedOutput(); err != nil { // #nosec
+	if out, err := exec.CommandContext(ctx, bin, "-test", "-c", path).CombinedOutput(); err != nil { // #nosec
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -823,6 +913,8 @@ func (m *Manager) reassignPorts(batch []*entry) {
 		}
 	}
 }
+
+const xrayStartupGrace = 100 * time.Millisecond
 
 func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration, aborted func() bool) error {
 	deadline := time.Now().Add(timeout)
@@ -876,7 +968,20 @@ func waitForPorts(ports []int, done <-chan struct{}, timeout time.Duration, abor
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	return nil
+	// A foreign listener on one of the chosen ports can answer the probe even
+	// when xray failed to bind and exited. Stay alive briefly after all ports
+	// answer, then confirm the child is still running.
+	select {
+	case <-done:
+		return fmt.Errorf("xray process exited unexpectedly")
+	case <-time.After(xrayStartupGrace):
+	}
+	select {
+	case <-done:
+		return fmt.Errorf("xray process exited unexpectedly")
+	default:
+		return nil
+	}
 }
 
 func slugTag(tag string) string {

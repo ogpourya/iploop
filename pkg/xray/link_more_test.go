@@ -217,6 +217,39 @@ func TestParseWireguardPreservesPlus(t *testing.T) {
 	}
 }
 
+func TestParseRejectsInvalidFinalMaskJSON(t *testing.T) {
+	link := "vless://uuid@host:443?security=none&fm=%7Bbad#x"
+	if _, err := ParseLink(link); err == nil {
+		t.Fatal("invalid fm JSON: want error (do not silently drop finalmask)")
+	}
+}
+
+func TestParseWireguardDefaultsAndRequiredKey(t *testing.T) {
+	ob, err := ParseLink("wg://SECRET@127.0.0.1?publickey=PUB#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := ob.Settings["peers"].([]any)[0].(map[string]any)
+	if peer["endpoint"] != "127.0.0.1:51820" {
+		t.Fatalf("endpoint = %v, want default wireguard port 51820", peer["endpoint"])
+	}
+	if _, err := ParseLink("wg://SECRET@127.0.0.1:51820?address=10.0.0.2/32#x"); err == nil {
+		t.Fatal("wireguard without publickey: want error")
+	}
+}
+
+func TestParseShadowsocksRejectsEmptyCredentials(t *testing.T) {
+	methodOnly := base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:"))
+	for _, link := range []string{
+		"ss://@example.com:8388#x",
+		"ss://" + methodOnly + "@example.com:8388#x",
+	} {
+		if _, err := ParseLink(link); err == nil {
+			t.Fatalf("ParseLink(%q): want empty-credential error", link)
+		}
+	}
+}
+
 func TestParseShadowsocksSIP002Forms(t *testing.T) {
 	ui := base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:pw"))
 	ob, err := ParseLink("ss://" + ui + "@example.com:8388/#x")

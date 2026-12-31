@@ -105,7 +105,8 @@ func startXrayManager(ctx context.Context, mgr *xray.Manager, links []string, ve
 			continue
 		}
 		if _, err := mgr.AddOutbound(ob); err != nil {
-			continue
+			mgr.StopAll()
+			return nil, err
 		}
 	}
 	if err := mgr.StartContext(ctx); err != nil {

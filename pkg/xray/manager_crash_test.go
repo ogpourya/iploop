@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -163,6 +164,147 @@ func TestStartContextHonorsCancel(t *testing.T) {
 	m.StopAll()
 }
 
+func TestLaunchWithRetryWrapperStopsStoppedManager(t *testing.T) {
+	m := NewManager()
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.StopAll()
+	if _, err := m.launchWithRetry("xray", []*entry{{outbound: ob, port: inst.Port, tag: inst.Tag}}, 0, 0); err == nil {
+		t.Fatal("launchWithRetry on stopped manager returned nil error")
+	}
+}
+
+func TestStartContextCancelStopsTestSubprocess(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	script := `#!/usr/bin/env python3
+import sys, time
+if "-test" in sys.argv[1:]:
+    time.sleep(0.5)
+    sys.exit(1)
+sys.exit(1)
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager()
+	m.binPath = bin
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#slowtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AddOutbound(ob); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	err = m.StartContext(ctx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("StartContext returned nil after cancel")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("canceled StartContext waited %v for xray -test subprocess", elapsed)
+	}
+	m.StopAll()
+}
+
+func TestInstancesKeepPortDuringCrashRestart(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	script := `#!/usr/bin/env python3
+import json, socket, sys, time
+args = sys.argv[1:]
+if "-test" in args:
+    sys.exit(0)
+port = json.load(open(args[args.index("-c") + 1]))["inbounds"][0]["port"]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen()
+time.sleep(0.15)
+sys.exit(1)
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager()
+	m.binPath = bin
+	m.restartBackoff = time.Second
+	m.crashWindow = time.Hour
+	m.crashLimit = 5
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopAll()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(m.batchesSnapshot()) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(m.batchesSnapshot()) != 0 {
+		t.Fatal("batch did not leave for its restart window")
+	}
+	insts := m.Instances()
+	if len(insts) != 1 || insts[0].Port != inst.Port {
+		t.Fatalf("Instances during restart = %v, want port %d", insts, inst.Port)
+	}
+}
+
+func TestStartRejectsForeignListenerOnChosenPort(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-test" ]; then exit 0; fi
+done
+sleep 0.05
+exit 1
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager()
+	m.binPath = bin
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#squat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(inst.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	defer m.StopAll()
+	if err := m.Start(); err == nil {
+		t.Fatal("Start succeeded although xray never bound the port (foreign listener answered)")
+	}
+	if n := len(m.batchesSnapshot()); n != 0 {
+		t.Fatalf("batches after failed Start = %d, want 0", n)
+	}
+}
+
 func TestStartFailsWhenOneBatchFails(t *testing.T) {
 	realXrayBin(t)
 	m := NewManager()
@@ -182,12 +324,11 @@ func TestStartFailsWhenOneBatchFails(t *testing.T) {
 	if _, err := m.AddOutbound(poison); err != nil {
 		t.Fatal(err)
 	}
+	defer m.StopAll()
 	if err := m.Start(); err == nil {
-		m.StopAll()
 		t.Fatal("Start returned nil although the second xray batch failed")
 	}
-	m.StopAll()
 	if n := len(m.batchesSnapshot()); n != 0 {
-		t.Fatalf("batches after failed Start = %d, want 0", n)
+		t.Fatalf("batches after failed Start = %d, want 0 (started batches must be stopped)", n)
 	}
 }

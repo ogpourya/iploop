@@ -123,19 +123,31 @@ func (s *Server) Serve() error {
 			_ = conn.Close()
 			continue
 		}
-		if !s.addConn(conn) { // shutting down; do not let this conn escape Close
+		if !s.registerClient(conn) { // shutting down; do not let this conn escape Close
 			s.stats.ActiveConns.Add(-1)
 			_ = conn.Close()
 			continue
 		}
-		s.wg.Add(1)
 		go s.handleConnection(conn)
 	}
 }
 
-// addConn tracks c for shutdown closing. It reports false once Close has
-// begun, so a connection accepted concurrently with Close is rejected by
-// the caller instead of escaping the snapshot below.
+// registerClient tracks a client connection and its handler waiter under one
+// lock, so Close can never return before a concurrently accepted handler.
+func (s *Server) registerClient(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	s.wg.Add(1)
+	return true
+}
+
+// addConn tracks a target/relay connection for shutdown closing. It reports
+// false once Close has begun, so a connection accepted concurrently with
+// Close is rejected by the caller instead of escaping the snapshot below.
 func (s *Server) addConn(c net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -178,6 +178,35 @@ func TestAllDeadRepeatedNextErrorsNotPanics(t *testing.T) {
 	}
 }
 
+func TestDedupWithPipeCredentials(t *testing.T) {
+	r := NewRotator(RotationSequential, false, 1)
+	r.AddProxy(mustProxy(t, "http://a%7Cb:c@127.0.0.1:8080"))
+	r.AddProxy(mustProxy(t, "http://a:b%7Cc@127.0.0.1:8080"))
+	if got := r.Count(); got != 2 {
+		t.Fatalf("Count = %d, want 2 distinct credential pairs", got)
+	}
+}
+
+func TestRemovedProxyMarksDoNotChangeAliveCount(t *testing.T) {
+	r := NewRotator(RotationSequential, true, 1)
+	a := mustProxy(t, "socks5://1.1.1.1:1080")
+	b := mustProxy(t, "socks5://2.2.2.2:1080")
+	r.AddProxy(a)
+	r.AddProxy(b)
+	r.ReplaceAll([]*Proxy{mustProxy(t, "socks5://2.2.2.2:1080")})
+	if r.Count() != 1 || r.AliveCount() != 1 {
+		t.Fatalf("after replace count=%d alive=%d, want 1/1", r.Count(), r.AliveCount())
+	}
+	r.MarkDead(a) // old in-flight proxy from before reload
+	if r.AliveCount() != 1 {
+		t.Fatalf("removed proxy MarkDead changed AliveCount to %d, want 1", r.AliveCount())
+	}
+	r.MarkAlive(a)
+	if r.AliveCount() != 1 {
+		t.Fatalf("removed proxy MarkAlive changed AliveCount to %d, want 1", r.AliveCount())
+	}
+}
+
 func TestMarkAliveOnAliveProxyKeepsPoolCache(t *testing.T) {
 	r := NewRotator(RotationSequential, true, 1)
 	a := mustProxy(t, "socks5://1.1.1.1:1080")

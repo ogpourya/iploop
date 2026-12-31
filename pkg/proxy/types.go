@@ -134,7 +134,10 @@ func (p *Proxy) String() string {
 // key is the identity used for dedup/matching; unlike String it includes
 // credentials, so same-host logins with different passwords stay distinct.
 func (p *Proxy) key() string {
-	return strings.ToLower(p.Type.String()) + "|" + p.addr + "|" + p.Username + "|" + p.Password
+	return strings.ToLower(p.Type.String()) + "|" +
+		strconv.Itoa(len(p.addr)) + "|" + p.addr + "|" +
+		strconv.Itoa(len(p.Username)) + "|" + p.Username + "|" +
+		strconv.Itoa(len(p.Password)) + "|" + p.Password
 }
 
 func (p *Proxy) MarkDead() {
