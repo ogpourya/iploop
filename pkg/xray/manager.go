@@ -119,7 +119,7 @@ func NewManager() *Manager {
 // cwd-relative ".local/bin/xray".
 func xrayCachePath() (string, bool) {
 	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	if err != nil || home == "" || !filepath.IsAbs(home) {
 		return "", false
 	}
 	return filepath.Join(home, ".local", "bin", "xray"), true

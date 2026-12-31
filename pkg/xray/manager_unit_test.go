@@ -386,4 +386,8 @@ func TestXrayCachePathHomeUnset(t *testing.T) {
 	if p, ok := xrayCachePath(); ok {
 		t.Fatalf("HOME unset: got %q, want no cache path", p)
 	}
+	t.Setenv("HOME", "relative")
+	if p, ok := xrayCachePath(); ok {
+		t.Fatalf("relative HOME: got %q, want no cwd-relative cache path", p)
+	}
 }

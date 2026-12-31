@@ -55,6 +55,9 @@ func (d *Display) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			d.render()
 		}
 	}

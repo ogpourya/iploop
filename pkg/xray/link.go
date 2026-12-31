@@ -129,6 +129,12 @@ func parseVmess(link string) (*XrayOutbound, error) {
 					}
 				case string:
 					tlsParams.Set(k, x)
+				case float64:
+					if x != 0 {
+						tlsParams.Set(k, "1")
+					} else {
+						tlsParams.Set(k, "0")
+					}
 				}
 			}
 		}
@@ -183,6 +189,19 @@ func parseURLLink(link string) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid URL")
 	}
 	return u, nil
+}
+
+// userSecret returns the full userinfo for single-secret protocols
+// (Trojan password, Hysteria auth), preserving a raw colon when present.
+func userSecret(u *url.URL) string {
+	if u.User == nil {
+		return ""
+	}
+	secret := u.User.Username()
+	if pw, ok := u.User.Password(); ok {
+		return secret + ":" + pw
+	}
+	return secret
 }
 
 // parseStreamURL parses a scheme://user@host[:port] share link and returns
@@ -258,7 +277,7 @@ func parseTrojan(link string) (*XrayOutbound, error) {
 	if err != nil {
 		return nil, err
 	}
-	pw := u.User.Username()
+	pw := userSecret(u)
 	network := params.Get("type")
 	if network == "" {
 		network = "tcp"
@@ -380,7 +399,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 	if u.User == nil || u.User.Username() == "" {
 		return nil, fmt.Errorf("missing auth in hysteria2 link")
 	}
-	auth := u.User.Username()
+	auth := userSecret(u)
 	host := u.Hostname()
 	if host == "" {
 		return nil, fmt.Errorf("missing host in hysteria2 link")

@@ -385,6 +385,9 @@ func watchXrayLost(ctx context.Context, rl *reloader) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			m := rl.mgr.Load()
 			if m == nil {
 				continue

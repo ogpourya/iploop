@@ -217,6 +217,33 @@ func TestParseWireguardPreservesPlus(t *testing.T) {
 	}
 }
 
+func TestParseVmessNumericInsecureRejected(t *testing.T) {
+	raw := `{"add":"h.example.com","port":443,"id":"uuid","net":"tcp","tls":"tls","insecure":1,"ps":"n"}`
+	enc := base64.StdEncoding.EncodeToString([]byte(raw))
+	if _, err := ParseLink("vmess://" + enc); err == nil {
+		t.Fatal("vmess numeric insecure=1: want error")
+	}
+}
+
+func TestParsePasswordsWithRawColon(t *testing.T) {
+	ob, err := ParseLink("trojan://user:pass@example.com:443#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := ob.Settings["servers"].([]any)[0].(map[string]any)
+	if srv["password"] != "user:pass" {
+		t.Fatalf("trojan password = %q, want user:pass", srv["password"])
+	}
+	ob, err = ParseLink("hysteria2://user:pass@example.com:443#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := ob.StreamSettings["hysteriaSettings"].(map[string]any)
+	if hs["auth"] != "user:pass" {
+		t.Fatalf("hysteria auth = %q, want user:pass", hs["auth"])
+	}
+}
+
 func TestParseTLSVerifyPeerCertByName(t *testing.T) {
 	ob, err := ParseLink("vless://uuid@host:443?security=tls&vcn=verify.example.com#x")
 	if err != nil {
