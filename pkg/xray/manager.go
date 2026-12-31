@@ -372,11 +372,11 @@ func archString() (string, error) {
 }
 
 func (m *Manager) AddOutbound(ob *XrayOutbound) (*Instance, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.stopped.Load() {
 		return nil, fmt.Errorf("manager stopped")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.usedPorts == nil {
 		m.usedPorts = make(map[int]struct{})
 	}
@@ -514,7 +514,7 @@ func (m *Manager) launchWithRetryMode(ctx context.Context, bin string, batch []*
 		if attempt > 0 && reassign {
 			m.reassignPorts(batch)
 		}
-		rb, err := m.launchBatchContext(ctx, bin, batch, crashes)
+		rb, err := m.launchBatchContext(ctx, bin, batch, crashes, reassign)
 		if err == nil {
 			go m.watchBatch(rb)
 			return rb, nil
@@ -527,10 +527,10 @@ func (m *Manager) launchWithRetryMode(ctx context.Context, bin string, batch []*
 func (m *Manager) launchBatch(bin string, batch []*entry, crashes int) (*runningBatch, error) {
 	ctx, cancel := m.operationContext(context.Background())
 	defer cancel()
-	return m.launchBatchContext(ctx, bin, batch, crashes)
+	return m.launchBatchContext(ctx, bin, batch, crashes, true)
 }
 
-func (m *Manager) launchBatchContext(ctx context.Context, bin string, batch []*entry, crashes int) (*runningBatch, error) {
+func (m *Manager) launchBatchContext(ctx context.Context, bin string, batch []*entry, crashes int, quarantine bool) (*runningBatch, error) {
 	m.mu.Lock()
 	if m.stopped.Load() || ctx.Err() != nil {
 		m.mu.Unlock()
@@ -543,8 +543,11 @@ func (m *Manager) launchBatchContext(ctx context.Context, bin string, batch []*e
 	m.mu.Unlock()
 	defer m.startWg.Done()
 	// One bad link (e.g. fragment mask xray rejects) kills the whole batch
-	// config, so quarantine poisons via `xray -test` before starting.
-	batch = m.quarantineContext(ctx, bin, batch)
+	// config, so quarantine poisons via `xray -test` before the first start.
+	// Crash restarts reuse the already-validated entries.
+	if quarantine {
+		batch = m.quarantineContext(ctx, bin, batch)
+	}
 	if len(batch) == 0 {
 		return nil, fmt.Errorf("all outbounds in batch failed validation")
 	}
@@ -885,7 +888,7 @@ func (m *Manager) quarantineContext(ctx context.Context, bin string, batch []*en
 			defer func() { <-sem }()
 			if err := testConfigContext(ctx, bin, []*entry{e}); err == nil {
 				ok[i] = true
-			} else {
+			} else if ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "Warning: dropping invalid xray config (tag %q)\n", e.tag)
 			}
 		}(i, e)

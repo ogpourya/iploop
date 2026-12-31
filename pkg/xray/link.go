@@ -393,7 +393,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 		return nil, err
 	}
 	params := u.Query()
-	if err := rejectInsecureTLS(params, "pinSHA256", "vcn", "verifyPeerCertByName"); err != nil {
+	if err := rejectInsecureTLS(params, "pinSHA256", "pcs", "vcn", "verifyPeerCertByName"); err != nil {
 		return nil, err
 	}
 
@@ -411,7 +411,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 			"fingerprint":          params.Get("fp"),
 			"echConfigList":        params.Get("ech"),
 			"verifyPeerCertByName": firstNonEmpty(params.Get("vcn"), params.Get("verifyPeerCertByName")),
-			"pinnedPeerCertSha256": params.Get("pinSHA256"),
+			"pinnedPeerCertSha256": firstParam(params, "pinSHA256", "pcs"),
 		},
 	}
 	if err := applyFinalMask(stream, params); err != nil {

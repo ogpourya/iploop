@@ -12,6 +12,64 @@ import (
 	"time"
 )
 
+func TestCrashRestartSkipsQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	script := `#!/usr/bin/env python3
+import json, os, socket, sys
+args = sys.argv[1:]
+if "-test" in args:
+    sys.exit(1 if os.path.exists(os.environ["BAD_TEST_FILE"]) else 0)
+port = json.load(open(args[args.index("-c") + 1]))["inbounds"][0]["port"]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen()
+while True:
+    c, _ = s.accept()
+    c.close()
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "badtest")
+	t.Setenv("BAD_TEST_FILE", marker)
+	m := NewManager()
+	m.binPath = bin
+	m.restartBackoff = 50 * time.Millisecond
+	m.crashWindow = time.Hour
+	m.crashLimit = 5
+	ob, err := ParseLink("trojan://pw@127.0.0.1:443?security=tls#requarantine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := m.AddOutbound(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopAll()
+	if err := os.WriteFile(marker, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := m.batchesSnapshot()[0]
+	if err := old.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, b := range m.batchesSnapshot() {
+			if b != old && len(b.entries) == 1 && b.entries[0].port == inst.Port {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("crash restart re-ran quarantine and lost the already-validated batch")
+}
+
 func TestCrashRestartKeepsPort(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "xray")
