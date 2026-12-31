@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,6 +154,26 @@ func TestWatchAllDeadFires(t *testing.T) {
 	case <-fired2:
 		t.Fatal("watchAllDead fired while a proxy is alive")
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestWatchAllDeadContextStops(t *testing.T) {
+	old := watchCheckInterval
+	watchCheckInterval = 5 * time.Millisecond
+	defer func() { watchCheckInterval = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchAllDeadContext(ctx, proxy.NewRotator(proxy.RotationSequential, true, 1), true, func() {
+			t.Error("onDead fired after context cancel")
+		})
+		close(done)
+	}()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchAllDeadContext did not stop on cancel")
 	}
 }
 

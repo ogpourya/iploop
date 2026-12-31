@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +56,24 @@ func TestDisplayRender(t *testing.T) {
 	}
 	if out.String() == line {
 		t.Fatal("ticker never rendered after Start")
+	}
+}
+
+func TestDisplayStartContextStopsOnCancel(t *testing.T) {
+	d := NewDisplay(proxy.NewRotator(proxy.RotationSequential, false, 1), &server.Stats{})
+	d.out = &lockedBuffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	d.StartContext(ctx)
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		d.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Display did not stop after context cancel")
 	}
 }
 

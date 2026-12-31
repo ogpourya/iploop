@@ -81,9 +81,10 @@ func parse(fs *flag.FlagSet, args []string) (*Config, error) {
 	if cfg.ListenAddr == "" {
 		return nil, fmt.Errorf("invalid -listen %q (want host:port)", cfg.ListenAddr)
 	}
-	if _, _, err := net.SplitHostPort(cfg.ListenAddr); err != nil {
-		// Allow bare host? Require host:port for clarity.
+	if _, port, err := net.SplitHostPort(cfg.ListenAddr); err != nil {
 		return nil, fmt.Errorf("invalid -listen %q (want host:port): %v", cfg.ListenAddr, err)
+	} else if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+		return nil, fmt.Errorf("invalid -listen %q (want a port in 0-65535)", cfg.ListenAddr)
 	}
 	if cfg.DialTimeout < 1 {
 		return nil, fmt.Errorf("invalid -dial-timeout %d (want >= 1 second)", cfg.DialTimeout)

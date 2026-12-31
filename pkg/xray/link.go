@@ -113,6 +113,11 @@ func parseVmess(link string) (*XrayOutbound, error) {
 		if alpn := getString(j, "alpn", ""); alpn != "" {
 			tlsParams.Set("alpn", alpn)
 		}
+		for _, k := range []string{"pcs", "vcn"} {
+			if v := getString(j, k, ""); v != "" {
+				tlsParams.Set(k, v)
+			}
+		}
 		for _, k := range []string{"insecure", "allowInsecure"} {
 			if v, ok := j[k]; ok {
 				switch x := v.(type) {
@@ -127,7 +132,7 @@ func parseVmess(link string) (*XrayOutbound, error) {
 				}
 			}
 		}
-		if err := rejectInsecureTLS(tlsParams); err != nil {
+		if err := rejectInsecureTLS(tlsParams, "pcs", "vcn"); err != nil {
 			return nil, err
 		}
 		applySecurity(stream, tlsParams)
@@ -222,7 +227,7 @@ func parseVless(link string) (*XrayOutbound, error) {
 		security = "none"
 	}
 	if security == "tls" {
-		if err := rejectInsecureTLS(params, "pcs"); err != nil {
+		if err := rejectInsecureTLS(params, "pcs", "vcn", "verifyPeerCertByName"); err != nil {
 			return nil, err
 		}
 	}
@@ -263,7 +268,7 @@ func parseTrojan(link string) (*XrayOutbound, error) {
 		security = "tls"
 	}
 	if security == "tls" {
-		if err := rejectInsecureTLS(params, "pcs"); err != nil {
+		if err := rejectInsecureTLS(params, "pcs", "vcn", "verifyPeerCertByName"); err != nil {
 			return nil, err
 		}
 	}
@@ -388,7 +393,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 		return nil, err
 	}
 	params := u.Query()
-	if err := rejectInsecureTLS(params, "pinSHA256"); err != nil {
+	if err := rejectInsecureTLS(params, "pinSHA256", "vcn", "verifyPeerCertByName"); err != nil {
 		return nil, err
 	}
 
@@ -405,7 +410,7 @@ func parseHysteria2(link string) (*XrayOutbound, error) {
 			"alpn":                 splitCommaOrDefault(params.Get("alpn"), []string{"h3"}),
 			"fingerprint":          params.Get("fp"),
 			"echConfigList":        params.Get("ech"),
-			"verifyPeerCertByName": "",
+			"verifyPeerCertByName": firstNonEmpty(params.Get("vcn"), params.Get("verifyPeerCertByName")),
 			"pinnedPeerCertSha256": params.Get("pinSHA256"),
 		},
 	}
@@ -613,6 +618,7 @@ func applySecurity(stream map[string]any, p url.Values) {
 			tls["alpn"] = splitComma(alpn)
 		}
 		tls["echConfigList"] = p.Get("ech")
+		tls["verifyPeerCertByName"] = firstNonEmpty(p.Get("vcn"), p.Get("verifyPeerCertByName"))
 		tls["pinnedPeerCertSha256"] = p.Get("pcs")
 	case "reality":
 		re := subSettings(stream, "realitySettings")

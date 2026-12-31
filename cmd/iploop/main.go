@@ -302,6 +302,9 @@ func (rl *reloader) apply(lines []string) bool {
 		return false
 	}
 	newPlain, newXray := splitLines(lines)
+	if ctx.Err() != nil {
+		return false
+	}
 	if xraySetEqual(newXray, rl.fileXray) && rl.localsHealthy() {
 		rl.filePlain = newPlain
 		rl.fileXray = newXray
@@ -433,25 +436,34 @@ func allProxiesDead(r *proxy.Rotator, skipDead bool) bool {
 // that retry ever happens. (Tying this to the display meant -metrics=false
 // silently disabled the exit.)
 func watchAllDead(r *proxy.Rotator, skipDead bool, onDead func(), busy ...func() bool) {
+	watchAllDeadContext(context.Background(), r, skipDead, onDead, busy...)
+}
+
+func watchAllDeadContext(ctx context.Context, r *proxy.Rotator, skipDead bool, onDead func(), busy ...func() bool) {
 	ticker := time.NewTicker(watchCheckInterval)
 	defer ticker.Stop()
 	var deadSince time.Time
-	for range ticker.C {
-		if allProxiesDead(r, skipDead) {
-			now := time.Now()
-			if deadSince.IsZero() {
-				deadSince = now
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if allProxiesDead(r, skipDead) {
+				now := time.Now()
+				if deadSince.IsZero() {
+					deadSince = now
+				}
+				if len(busy) > 0 && busy[0] != nil && busy[0]() {
+					deadSince = now
+					continue
+				}
+				if now.Sub(deadSince) >= r.ReviveDelay() {
+					onDead()
+					return
+				}
+			} else {
+				deadSince = time.Time{}
 			}
-			if len(busy) > 0 && busy[0] != nil && busy[0]() {
-				deadSince = now
-				continue
-			}
-			if now.Sub(deadSince) >= r.ReviveDelay() {
-				onDead()
-				return
-			}
-		} else {
-			deadSince = time.Time{}
 		}
 	}
 }
@@ -589,18 +601,22 @@ func run() int {
 	// All-dead exit runs whether or not the terminal display is enabled;
 	// it asks run() to return so the deferred cleanup stops xray too.
 	shutdown := make(chan struct{})
-	go watchAllDead(rotator, cfg.SkipDead, func() {
-		if cfg.MetricsEnabled {
-			fmt.Print("\033[?25h")
-		}
-		fmt.Fprintf(os.Stderr, "\nAll proxies are dead, exiting\n")
-		close(shutdown)
-	}, func() bool { return srv.Stats().ActiveConns.Load() > 0 })
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		watchAllDeadContext(ctx, rotator, cfg.SkipDead, func() {
+			if cfg.MetricsEnabled {
+				fmt.Print("\033[?25h")
+			}
+			fmt.Fprintf(os.Stderr, "\nAll proxies are dead, exiting\n")
+			close(shutdown)
+		}, func() bool { return srv.Stats().ActiveConns.Load() > 0 })
+	}()
 
+	var display *metrics.Display
 	if cfg.MetricsEnabled {
-		display := metrics.NewDisplay(rotator, srv.Stats())
-		display.Start()
-		defer fmt.Print("\033[?25h\n")
+		display = metrics.NewDisplay(rotator, srv.Stats())
+		display.StartContext(ctx)
 	}
 
 	code := 1
@@ -612,5 +628,8 @@ func run() int {
 	}
 	cancel()
 	bgWG.Wait()
+	if display != nil {
+		display.Wait()
+	}
 	return code
 }

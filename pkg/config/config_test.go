@@ -98,6 +98,19 @@ func TestNumericValidation(t *testing.T) {
 	}
 }
 
+func TestListenValidation(t *testing.T) {
+	for _, bad := range []string{"", "127.0.0.1", "127.0.0.1:abc", "127.0.0.1:70000", "127.0.0.1:-1"} {
+		if err := parseErr(t, "-listen", bad); err == nil {
+			t.Fatalf("-listen %q: want error", bad)
+		}
+	}
+	for _, good := range []string{"127.0.0.1:33333", ":33333", "[::1]:8080"} {
+		if cfg := parseArgs(t, "-listen", good); cfg.ListenAddr != good {
+			t.Fatalf("-listen %q: got %q", good, cfg.ListenAddr)
+		}
+	}
+}
+
 func TestProxyFileEnvFallback(t *testing.T) {
 	t.Setenv("IPLOOP_PROXY_FILE", "/tmp/from-env.txt")
 	if got := parseArgs(t).ProxyFile; got != "/tmp/from-env.txt" {

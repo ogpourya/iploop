@@ -217,6 +217,28 @@ func TestParseWireguardPreservesPlus(t *testing.T) {
 	}
 }
 
+func TestParseTLSVerifyPeerCertByName(t *testing.T) {
+	ob, err := ParseLink("vless://uuid@host:443?security=tls&vcn=verify.example.com#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls := ob.StreamSettings["tlsSettings"].(map[string]any)
+	if tls["verifyPeerCertByName"] != "verify.example.com" {
+		t.Fatalf("vless verifyPeerCertByName = %v", tls["verifyPeerCertByName"])
+	}
+	if _, err := ParseLink("vless://uuid@host:443?security=tls&insecure=1&vcn=verify.example.com#x"); err != nil {
+		t.Fatalf("insecure with vcn should be supported: %v", err)
+	}
+	ob, err = ParseLink("hysteria2://pw@host:443?vcn=verify.example.com#x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls = ob.StreamSettings["tlsSettings"].(map[string]any)
+	if tls["verifyPeerCertByName"] != "verify.example.com" {
+		t.Fatalf("hysteria2 verifyPeerCertByName = %v", tls["verifyPeerCertByName"])
+	}
+}
+
 func TestParseRejectsInvalidFinalMaskJSON(t *testing.T) {
 	link := "vless://uuid@host:443?security=none&fm=%7Bbad#x"
 	if _, err := ParseLink(link); err == nil {

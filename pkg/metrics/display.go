@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ type Display struct {
 	rotator *proxy.Rotator
 	stats   *server.Stats
 	out     io.Writer
+	done    chan struct{}
 }
 
 func NewDisplay(rotator *proxy.Rotator, stats *server.Stats) *Display {
@@ -22,22 +24,39 @@ func NewDisplay(rotator *proxy.Rotator, stats *server.Stats) *Display {
 		rotator: rotator,
 		stats:   stats,
 		out:     os.Stdout,
+		done:    make(chan struct{}),
 	}
 }
 
 func (d *Display) Start() {
-	go d.run()
+	go d.run(context.Background())
 }
 
-func (d *Display) run() {
+func (d *Display) StartContext(ctx context.Context) {
+	go func() {
+		defer close(d.done)
+		d.run(ctx)
+	}()
+}
+
+func (d *Display) Wait() {
+	<-d.done
+}
+
+func (d *Display) run(ctx context.Context) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	fmt.Fprint(d.out, "\033[?25l")
 	defer fmt.Fprint(d.out, "\033[?25h\n")
 
-	for range ticker.C {
-		d.render()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.render()
+		}
 	}
 }
 
