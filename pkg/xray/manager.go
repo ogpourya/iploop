@@ -127,10 +127,13 @@ func xrayCachePath() (string, bool) {
 
 func executableFile(p string) bool {
 	info, err := os.Stat(p)
-	if err != nil {
+	if err != nil || info.IsDir() {
 		return false
 	}
-	return !info.IsDir() && info.Mode().Perm()&0111 != 0
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0111 != 0
 }
 
 // lookupXray finds an installed xray without downloading. Only $PATH hits

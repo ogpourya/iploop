@@ -190,10 +190,14 @@ func (d *Dialer) doHTTPConnect(ctx context.Context, conn net.Conn, p *proxy.Prox
 		status = fields[1]
 	}
 	if status != "200" {
-		if status == "407" { // proxy authentication required: proxy's fault
-			return nil, fmt.Errorf("HTTP proxy returned: %s", strings.TrimSpace(line))
+		statusLine := strings.TrimSpace(line)
+		if len(statusLine) > 200 {
+			statusLine = statusLine[:200]
 		}
-		return nil, fmt.Errorf("%w: HTTP proxy returned: %s", errTargetFailed, strings.TrimSpace(line))
+		if status == "407" { // proxy authentication required: proxy's fault
+			return nil, fmt.Errorf("HTTP proxy returned: %q", statusLine)
+		}
+		return nil, fmt.Errorf("%w: HTTP proxy returned: %q", errTargetFailed, statusLine)
 	}
 
 	// Read until empty line (end of headers)

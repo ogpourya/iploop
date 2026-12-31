@@ -513,6 +513,23 @@ func startFakeHTTPProxy(t *testing.T, statusLine string) string {
 	return ln.Addr().String()
 }
 
+func TestHTTPStatusErrorIsSanitized(t *testing.T) {
+	addr := startFakeHTTPProxy(t, "HTTP/1.1 407 \x1b[31m"+strings.Repeat("x", 500))
+	d := NewDialer(false, 2*time.Second, false, true)
+	p := mustProxy(t, "http://"+addr)
+	_, err := d.Dial(context.Background(), p, "example.com:443")
+	if err == nil {
+		t.Fatal("407 with control characters: want error")
+	}
+	msg := err.Error()
+	if strings.ContainsAny(msg, "\x1b\r\n") {
+		t.Fatalf("proxy status error kept control characters: %q", msg)
+	}
+	if len(msg) > 300 {
+		t.Fatalf("proxy status error not bounded: %d bytes", len(msg))
+	}
+}
+
 func TestHTTPConnectBare200Accepted(t *testing.T) {
 	addr := startFakeHTTPProxy(t, "HTTP/1.1 200")
 	d := NewDialer(false, 2*time.Second, false, true)
